@@ -141,6 +141,36 @@ public f<byte*> Mapper.lookupGlobal(const llvm::Value& global) {
     return TPDEMapperLookupGlobal(this.self, global.getRef());
 }
 
+// Layout of a Spice function pointer: the address of the code and the pointer to the captures of a lambda. Functions of mapped
+// modules don't capture anything, so the latter is nil
+type FatFunctionPointer struct {
+    byte* code
+    byte* captures
+}
+
+type T dyn;
+
+/**
+ * Get a function of the compiled module as callable function pointer. Pass the function type as template argument:
+ * mapper.lookupFunction<f<int>(int, int)>(addFunction). The function type has to match the signature of the function, which
+ * is not checked. The pointer is only valid as long as a copy of the mapper exists.
+ *
+ * @param function Function of the module, that was compiled
+ * @return Function pointer or nil, if the function is not part of the compiled module or the mapper is not valid
+ */
+public f<T> Mapper.lookupFunction<T>(const llvm::Function& function) {
+    const byte* address = this.lookupGlobal(function);
+    if address == nil<byte*> {
+        return nil<T>;
+    }
+    FatFunctionPointer fatPtr = FatFunctionPointer{ address, nil<byte*> };
+    unsafe {
+        // Spice can't cast raw addresses to function types, so reinterpret the function pointer layout
+        T* functionPtr = cast<T*>(&fatPtr);
+        return *functionPtr;
+    }
+}
+
 // ===== Compiler =====
 
 /**
@@ -277,17 +307,8 @@ public f<bool> Compiler.compileToBuffer(llvm::Module& module, Vector<byte>& outp
     return false;
 }
 
-/**
- * Compile the given module and map it into memory, so that its code can be executed within the current process (JIT). Calls
- * to external symbols are resolved within the symbols of the running process. The module might be modified during compilation.
- * Unwind information is registered as well.
- *
- * @param module Module to compile
- * @param mapper Mapper, that holds the mapped code on success. Use lookupGlobal() to get the addresses of its globals
- * @param errorMessage Error message, if the compilation failed. Cleared if it succeeded
- * @return True if the compilation failed
- */
-public f<bool> Compiler.compileAndMap(llvm::Module& module, Mapper& mapper, String& errorMessage) {
+// Compile the module and map it into memory. Null for the resolver stands for resolving within the running process
+f<bool> Compiler.compileAndMapWithResolver(llvm::Module& module, byte* resolver, Mapper& mapper, String& errorMessage) {
     if !this.isValid() {
         errorMessage = String("The TPDE compiler is not valid");
         return true;
@@ -296,7 +317,7 @@ public f<bool> Compiler.compileAndMap(llvm::Module& module, Mapper& mapper, Stri
     mapper.dispose();
     string outMessage = nil<string>;
     TPDEMapperRef outMapper = nil<TPDEMapperRef>;
-    const bool errorOccurred = TPDECompileAndMap(this.self, module.getRef(), nil<byte*>, &outMapper, &outMessage) != 0;
+    const bool errorOccurred = TPDECompileAndMap(this.self, module.getRef(), resolver, &outMapper, &outMessage) != 0;
     if outMessage != nil<string> {
         errorMessage = String(outMessage);
         LLVMDisposeMessage(outMessage);
@@ -307,34 +328,34 @@ public f<bool> Compiler.compileAndMap(llvm::Module& module, Mapper& mapper, Stri
 
 /**
  * Compile the given module and map it into memory, so that its code can be executed within the current process (JIT). Calls
+ * to external symbols are resolved within the symbols of the running process. The module might be modified during compilation.
+ * Unwind information is registered as well.
+ *
+ * @param module Module to compile
+ * @param mapper Mapper, that holds the mapped code on success. Use lookupFunction() or lookupGlobal() to get addresses
+ * @param errorMessage Error message, if the compilation failed. Cleared if it succeeded
+ * @return True if the compilation failed
+ */
+public f<bool> Compiler.compileAndMap(llvm::Module& module, Mapper& mapper, String& errorMessage) {
+    return this.compileAndMapWithResolver(module, nil<byte*>, mapper, errorMessage);
+}
+
+/**
+ * Compile the given module and map it into memory, so that its code can be executed within the current process (JIT). Calls
  * to external symbols are resolved by the given resolver. The module might be modified during compilation. Unwind information
  * is registered as well.
  *
  * @param module Module to compile
  * @param resolver Function, that returns the address of the external symbol with the given name or nil, if it is unknown
- * @param mapper Mapper, that holds the mapped code on success. Use lookupGlobal() to get the addresses of its globals
+ * @param mapper Mapper, that holds the mapped code on success. Use lookupFunction() or lookupGlobal() to get addresses
  * @param errorMessage Error message, if the compilation failed. Cleared if it succeeded
  * @return True if the compilation failed
  */
 public f<bool> Compiler.compileAndMap(llvm::Module& module, f<byte*>(string) resolver, Mapper& mapper, String& errorMessage) {
-    if !this.isValid() {
-        errorMessage = String("The TPDE compiler is not valid");
-        return true;
-    }
-    errorMessage.clear();
-    mapper.dispose();
-    string outMessage = nil<string>;
-    TPDEMapperRef outMapper = nil<TPDEMapperRef>;
-    bool errorOccurred = false;
+    // The resolver is passed to C as plain function pointer, see the declaration of TPDECompileAndMap
     unsafe {
-        errorOccurred = TPDECompileAndMap(this.self, module.getRef(), cast<byte*>(resolver), &outMapper, &outMessage) != 0;
+        return this.compileAndMapWithResolver(module, cast<byte*>(resolver), mapper, errorMessage);
     }
-    if outMessage != nil<string> {
-        errorMessage = String(outMessage);
-        LLVMDisposeMessage(outMessage);
-    }
-    mapper.self = outMapper;
-    return errorOccurred;
 }
 
 // ===== Tests =====
@@ -456,14 +477,19 @@ f<bool> testCompileModule() {
     return true;
 }
 
-// Layout of a Spice function pointer: the code address and the pointer to the captures of a lambda, which is not used here
-type FatFunctionPointer struct {
-    byte* code
-    byte* captures
+// Function, that the module of the resolver test calls as external symbol
+f<int> providedByTest() {
+    return 1234;
 }
 
-// Resolver for the test below, that does not know any symbol
-f<byte*> resolveNothing(string name) {
+// Resolver for the tests below, that only knows the symbol of the function above
+f<byte*> resolveTestSymbol(string name) {
+    if String(name) == "tpde_test_provided" {
+        // The cast yields a function pointer, that C code can call (see the declaration of TPDECompileAndMap)
+        unsafe {
+            return cast<byte*>(providedByTest);
+        }
+    }
     return nil<byte*>;
 }
 
@@ -498,12 +524,8 @@ f<bool> testCompileAndMapModule() {
     assert errorMessage.isEmpty();
     assert mapper.isValid();
     assert mapper.lookupGlobal(addFunc) != nil<byte*>;
-    unsafe {
-        FatFunctionPointer fatPtr = FatFunctionPointer{ mapper.lookupGlobal(addFunc), nil<byte*> };
-        f<int>(int, int)* addPtr = cast<f<int>(int, int)*>(&fatPtr);
-        f<int>(int, int) add = *addPtr;
-        assert add(20, 22) == 42;
-    }
+    const f<int>(int, int) add = mapper.lookupFunction<f<int>(int, int)>(addFunc);
+    assert add(20, 22) == 42;
 
     // Copies share the mapped code and keep it alive
     {
@@ -514,12 +536,55 @@ f<bool> testCompileAndMapModule() {
     assert mapper.lookupGlobal(addFunc) != nil<byte*>;
 
     // Compiling again with a custom resolver replaces the code of the mapper
-    assert !compiler.compileAndMap(module, resolveNothing, mapper, errorMessage);
+    assert !compiler.compileAndMap(module, resolveTestSymbol, mapper, errorMessage);
     assert errorMessage.isEmpty();
-    assert mapper.lookupGlobal(addFunc) != nil<byte*>;
+    assert mapper.lookupFunction<f<int>(int, int)>(addFunc)(1, 2) == 3;
 
     mapper.dispose();
     assert !mapper.isValid();
     assert mapper.lookupGlobal(addFunc) == nil<byte*>;
+    assert mapper.lookupFunction<f<int>(int, int)>(addFunc) == nil<f<int>(int, int)>;
+    return true;
+}
+
+#[test]
+f<bool> testCompileAndMapWithResolver() {
+    if !isAvailable() {
+        printf("TPDE is not available, skipping\n");
+        return true;
+    }
+
+    llvm::initializeNativeTarget();
+    llvm::initializeNativeAsmPrinter();
+    const llvm::Triple targetTriple = llvm::getDefaultTargetTriple();
+    string error;
+    llvm::Target target = llvm::getTargetFromTriple(targetTriple, &error);
+    llvm::TargetMachine targetMachine = target.createTargetMachine(targetTriple, "generic", "", llvm::LLVMCodeGenOptLevel::None, llvm::LLVMRelocMode::PIC, llvm::LLVMCodeModel::Default);
+
+    // int tpde_test_provided(); int callProvided() { return tpde_test_provided() + 1; }
+    llvm::LLVMContext context;
+    llvm::Module module = llvm::Module("tpde-test-resolver", context);
+    module.setDataLayout(targetMachine.createDataLayout());
+    module.setTargetTriple(targetTriple);
+    llvm::IRBuilder builder = llvm::IRBuilder(context);
+    const llvm::Type funcType = llvm::getFunctionType(builder.getInt32Ty(), Vector<llvm::Type>());
+    llvm::Function providedFunc = llvm::Function(module, "tpde_test_provided", funcType);
+    providedFunc.setLinkage(llvm::LLVMLinkage::ExternalLinkage);
+    llvm::Function callFunc = llvm::Function(module, "callProvided", funcType);
+    callFunc.setLinkage(llvm::LLVMLinkage::ExternalLinkage);
+    llvm::BasicBlock entry = llvm::BasicBlock(context, "");
+    callFunc.pushBack(entry);
+    builder.setInsertPoint(entry);
+    llvm::Value provided = builder.createCall(providedFunc, Vector<llvm::Value>(), "provided");
+    builder.createRet(builder.createAdd(provided, builder.getInt32(1), "result"));
+
+    // The resolver provides the external symbol, so the mapped code calls the function of the test
+    Compiler compiler = Compiler(targetTriple);
+    Mapper mapper;
+    String errorMessage;
+    assert !compiler.compileAndMap(module, resolveTestSymbol, mapper, errorMessage);
+    assert errorMessage.isEmpty();
+    const f<int>() callProvided = mapper.lookupFunction<f<int>()>(callFunc);
+    assert callProvided() == 1235;
     return true;
 }

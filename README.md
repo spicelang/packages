@@ -24,6 +24,7 @@ This is the home repo of the official packages for the [Spice programming langua
 | [llvm](./packages/llvm)         | Bindings for the LLVM C API, to build, optimize and emit LLVM IR                                | [llvm](https://rack.spicelang.com/packages/llvm)         |
 | [manifest](./packages/manifest) | Model, validation and comment-preserving editing of `spice.toml`, the manifest of packages    | [manifest](https://rack.spicelang.com/packages/manifest) |
 | [mysql](./packages/mysql)       | Client for MySQL and MariaDB, written in Spice (TLS, prepared statements, connection pool)      | [mysql](https://rack.spicelang.com/packages/mysql)       |
+| [postgres](./packages/postgres) | Client for PostgreSQL, written in Spice (TLS, SCRAM-SHA-256, prepared statements, connection pool) | [postgres](https://rack.spicelang.com/packages/postgres) |
 | [semver](./packages/semver)     | Semantic versions and version constraints (`^`, `~`, wildcards, ranges)                         | [semver](https://rack.spicelang.com/packages/semver)     |
 | [sqlite](./packages/sqlite)     | Bindings for SQLite, an embedded, file-based SQL database                                       | [sqlite](https://rack.spicelang.com/packages/sqlite)     |
 | [template](./packages/template) | HTML template engine with a Jinja-like syntax (inheritance, macros, includes, filters)          | [template](https://rack.spicelang.com/packages/template) |

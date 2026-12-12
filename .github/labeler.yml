@@ -28,6 +28,11 @@
       - any-glob-to-any-file:
           - 'packages/mysql/**/*'
 
+'postgres':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/postgres/**/*'
+
 'semver':
   - changed-files:
       - any-glob-to-any-file:

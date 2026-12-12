@@ -1,0 +1,11 @@
+[package]
+name = "postgres"
+version = "0.1.0"
+description = "Client for PostgreSQL, written in Spice: TLS, SCRAM-SHA-256, server-side parameters, prepared statements, pool"
+license = "MIT"
+authors = ["Marc Auberer <marc.auberer@chillibits.com>"]
+repository = "https://github.com/spicelang/packages"
+spice = ">=0.30.2"
+entry = "postgres.spice"
+
+[dependencies]

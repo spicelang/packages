@@ -1,0 +1,165 @@
+#![core.compiler.warnings.ignore]
+
+// Own imports
+import "protocol";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Text helpers: number formatting and parsing, quoting of string literals and identifiers, and the hex format of bytea.
+// Values travel between client and server as text (the text format of the protocol), so these are the conversions that
+// parameters and results need.
+// ---------------------------------------------------------------------------------------------------------------------
+
+ext f<int> snprintf(char* /*buffer*/, unsigned long /*size*/, string /*format*/, ...);
+ext f<double> strtod(string /*text*/, char** /*end*/);
+
+// ===== Numbers =====
+
+/**
+ * Formats an unsigned number in decimal
+ */
+public f<String> pgFormatUnsigned(unsigned long value) {
+    String digits = String();
+    unsigned long rest = value;
+    while rest > 0l || digits.isEmpty() {
+        digits.append(cast<char>(cast<unsigned int>('0') + cast<unsigned int>(rest % 10l)));
+        rest /= 10l;
+    }
+    digits.reverse();
+    return digits;
+}
+
+/**
+ * Formats a signed number in decimal
+ */
+public f<String> pgFormatSigned(long value) {
+    if value >= 0l { return pgFormatUnsigned(cast<unsigned long>(value)); }
+    // Negate in unsigned arithmetic, which also works for the smallest long
+    const unsigned long bits = cast<unsigned long>(value);
+    const unsigned long magnitude = ~bits + 1l;
+    String formatted = String("-");
+    formatted += pgFormatUnsigned(magnitude);
+    return formatted;
+}
+
+/**
+ * Formats a double with the given number of significant digits (printf "%.*g")
+ */
+f<String> pgFormatDoubleDigits(double value, int digits) {
+    char[64] buffer;
+    int length = 0;
+    unsafe {
+        length = snprintf(cast<char*>(&buffer), 64l, "%.*g", digits, value);
+    }
+    String formatted = String();
+    for int i = 0; i < length && i < 63; i++ {
+        formatted.append(buffer[i]);
+    }
+    return formatted;
+}
+
+/**
+ * Parses a decimal number, like strtod does
+ */
+public f<double> pgParseDouble(const String& text) {
+    double value = 0.0;
+    unsafe {
+        value = strtod(text.getRaw(), nil<char**>);
+    }
+    return value;
+}
+
+/**
+ * Checks if a double is neither infinite nor NaN
+ */
+public f<bool> pgIsFinite(double value) {
+    return value == value && value - value == 0.0;
+}
+
+/**
+ * Formats a double with the fewest significant digits, that read back as the same value, e.g. 0.1 instead of
+ * 0.10000000000000001. Infinity and NaN are written the way PostgreSQL reads them.
+ */
+public f<String> pgFormatDouble(double value) {
+    if !pgIsFinite(value) { return value != value ? String("NaN") : String(value > 0.0 ? "Infinity" : "-Infinity"); }
+    for int digits = 1; digits < 17; digits++ {
+        const String formatted = pgFormatDoubleDigits(value, digits);
+        if pgParseDouble(formatted) == value { return formatted; }
+    }
+    return pgFormatDoubleDigits(value, 17);
+}
+
+// ===== Quoting =====
+
+/**
+ * Quotes a string as SQL string literal, with doubled single quotes. This is correct for servers with
+ * standard_conforming_strings = on (the default since PostgreSQL 9.1), where a backslash is an ordinary character. Strings
+ * with a zero byte cannot be part of a PostgreSQL statement; prefer the parameters of `query`, which have no such limits.
+ *
+ * @param value String to quote
+ * @return Quoted literal, including the surrounding single quotes
+ */
+public f<String> pgQuoteString(const String& value) {
+    String quoted = String("'");
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const char c = value[i];
+        if c == '\'' { quoted.append('\''); }
+        quoted.append(c);
+    }
+    quoted.append('\'');
+    return quoted;
+}
+
+/**
+ * Quotes an identifier (e.g. a table or column name) with double quotes
+ */
+public f<String> pgQuoteIdentifier(const String& name) {
+    String quoted = String("\"");
+    for unsigned long i = 0l; i < name.getLength(); i++ {
+        const char c = name[i];
+        if c == '"' { quoted.append('"'); }
+        quoted.append(c);
+    }
+    quoted.append('"');
+    return quoted;
+}
+
+// ===== bytea =====
+
+/**
+ * Formats binary data in the hex format of bytea (`\x0a1b`), which is the text format of the bytea type
+ */
+public f<String> pgByteaHex(const String& value) {
+    const string digits = "0123456789abcdef";
+    String hex = String("\\x");
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const unsigned int b = pgByteAt(value, i);
+        hex.append(digits[b >> 4]);
+        hex.append(digits[b & 0xFu]);
+    }
+    return hex;
+}
+
+/**
+ * Value of a hex digit, or -1
+ */
+public f<int> pgHexDigitValue(char c) {
+    if c >= '0' && c <= '9' { return cast<int>(c) - cast<int>('0'); }
+    if c >= 'a' && c <= 'f' { return cast<int>(c) - cast<int>('a') + 10; }
+    if c >= 'A' && c <= 'F' { return cast<int>(c) - cast<int>('A') + 10; }
+    return -1;
+}
+
+/**
+ * Decodes the hex format of bytea (`\x0a1b`). Text, that is not in this format (the old escape format), is returned as it is.
+ */
+public f<String> pgDecodeBytea(const String& text) {
+    if text.getLength() < 2l || text[0l] != '\\' || text[1l] != 'x' { return text; }
+    String bytes = String();
+    for unsigned long i = 2l; i + 1l < text.getLength(); i += 2l {
+        const int high = pgHexDigitValue(text[i]);
+        const int low = pgHexDigitValue(text[i + 1l]);
+        if high < 0 || low < 0 { return text; }
+        pgAppendByte(bytes, cast<unsigned int>(high * 16 + low));
+    }
+    return bytes;
+}

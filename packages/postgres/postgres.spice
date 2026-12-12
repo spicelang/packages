@@ -1,0 +1,2223 @@
+// Std imports
+import "std/bindings/openssl/openssl";
+import "std/data/vector";
+import "std/io/file";
+import "std/iterator/array-iterator";
+import "std/net/socket";
+import "std/net/tls";
+import "std/os/mutex";
+import "std/time/time";
+
+// Own imports
+import "src/auth";
+import "src/errors";
+import "src/protocol";
+import "src/sql";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Client for PostgreSQL servers, written in Spice: it speaks the frontend/backend protocol (version 3) over TCP itself, so
+// it needs no client library (libpq). Supported are TLS, the authentication methods SCRAM-SHA-256, md5 and password,
+// queries with server-side parameters ($1, $2, ...), prepared statements, multiple statements and results, transactions
+// and a connection pool.
+//
+// Every method, that talks to the server, returns a Result. On failure, the code of its Error is the SQLSTATE of the
+// error packed into an integer (see `pgSqlStateCode`) and its message is a short static description. The full message of
+// the server, the SQLSTATE and the other fields (detail, hint, constraint, ...) are in `PgConnection.lastError` until the
+// next call.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== External functions =====
+ext f<long> strtoll(string /*text*/, char** /*end*/, int /*base*/);
+ext f<unsigned long> strtoull(string /*text*/, char** /*end*/, int /*base*/);
+
+// Generic type of the internal error helpers
+type T dyn;
+
+// ===== Constants =====
+public const unsigned short PG_DEFAULT_PORT = 5432s;
+
+// Types of columns (PgColumn.typeOid), the common ones. The OIDs of other types can be looked up in pg_type.
+public const unsigned int PG_TYPE_BOOL = 16u;
+public const unsigned int PG_TYPE_BYTEA = 17u;
+public const unsigned int PG_TYPE_CHAR = 18u;
+public const unsigned int PG_TYPE_INT8 = 20u;
+public const unsigned int PG_TYPE_INT2 = 21u;
+public const unsigned int PG_TYPE_INT4 = 23u;
+public const unsigned int PG_TYPE_TEXT = 25u;
+public const unsigned int PG_TYPE_OID = 26u;
+public const unsigned int PG_TYPE_JSON = 114u;
+public const unsigned int PG_TYPE_FLOAT4 = 700u;
+public const unsigned int PG_TYPE_FLOAT8 = 701u;
+public const unsigned int PG_TYPE_VARCHAR = 1043u;
+public const unsigned int PG_TYPE_DATE = 1082u;
+public const unsigned int PG_TYPE_TIME = 1083u;
+public const unsigned int PG_TYPE_TIMESTAMP = 1114u;
+public const unsigned int PG_TYPE_TIMESTAMPTZ = 1184u;
+public const unsigned int PG_TYPE_TIMETZ = 1266u;
+public const unsigned int PG_TYPE_NUMERIC = 1700u;
+public const unsigned int PG_TYPE_UUID = 2950u;
+public const unsigned int PG_TYPE_JSONB = 3802u;
+
+// SQLSTATEs of common errors (PgError.sqlState)
+public const string PG_UNIQUE_VIOLATION = "23505";
+public const string PG_FOREIGN_KEY_VIOLATION = "23503";
+public const string PG_NOT_NULL_VIOLATION = "23502";
+public const string PG_CHECK_VIOLATION = "23514";
+public const string PG_SERIALIZATION_FAILURE = "40001";
+public const string PG_DEADLOCK_DETECTED = "40P01";
+public const string PG_SYNTAX_ERROR = "42601";
+public const string PG_UNDEFINED_TABLE = "42P01";
+public const string PG_UNDEFINED_COLUMN = "42703";
+public const string PG_INVALID_PASSWORD = "28P01";
+public const string PG_QUERY_CANCELED = "57014";
+
+// SQLSTATEs of the errors, that this client reports itself
+public const string PG_CONNECTION_FAILURE = "08006";
+public const string PG_CONNECTION_DOES_NOT_EXIST = "08003";
+public const string PG_UNABLE_TO_CONNECT = "08001";
+public const string PG_PROTOCOL_VIOLATION = "08P01";
+public const string PG_PARAMETER_MISMATCH = "07001";
+public const string PG_FEATURE_NOT_SUPPORTED = "0A000";
+
+// Static messages of the errors, that the methods return (the details are in PgConnection.lastError)
+const string MSG_SERVER_ERROR = "The PostgreSQL server returned an error";
+const string MSG_CONNECTION_LOST = "Lost the connection to the PostgreSQL server";
+const string MSG_NOT_CONNECTED = "Not connected to a PostgreSQL server";
+const string MSG_MALFORMED = "The PostgreSQL server sent a malformed message";
+const string MSG_CONNECT = "Could not connect to the PostgreSQL server";
+const string MSG_TLS = "Could not establish a TLS connection to the PostgreSQL server";
+const string MSG_AUTH = "Authentication at the PostgreSQL server failed";
+const string MSG_PARAMS = "The parameters do not match the statement";
+
+const unsigned long READ_CHUNK_SIZE = 16384l;
+const unsigned long MAX_SAFE_JSON_INTEGER = 9007199254740991l; // 2^53 - 1, the largest integer a JavaScript number holds
+
+// ===== Options =====
+
+/**
+ * TLS modes, with the same meaning as the sslmode parameter of libpq (`allow` is treated as `prefer`)
+ */
+public type PgSslMode enum {
+    DISABLE = 0,     // Plain TCP
+    PREFER = 1,      // TLS if the server supports it, without verifying the certificate (default)
+    REQUIRE = 2,     // TLS, without verifying the certificate
+    VERIFY_CA = 3,   // TLS, with a certificate signed by a trusted CA
+    VERIFY_FULL = 4  // TLS, with a certificate signed by a trusted CA and issued for the host name
+}
+
+/**
+ * Connection options
+ */
+public type PgOptions struct {
+    public String host                    // Host name or IP address of the server (default "127.0.0.1")
+    public unsigned short port            // TCP port of the server (default 5432)
+    public String user                    // User name
+    public String password                // Password
+    public String database                // Database, "" for the one named like the user
+    public PgSslMode sslMode              // TLS mode (default PREFER)
+    public String sslCaFile               // PEM file of trusted CAs for VERIFY_CA/VERIFY_FULL, "" for the system store
+    public String applicationName         // Shown in pg_stat_activity, "" for none
+    public unsigned long timeoutMillis    // Limit for every read and write on the connection, 0 for none (default)
+    public Vector<String> initCommands    // Statements, that run on every new connection (e.g. "SET TIME ZONE 'UTC'")
+    public Vector<String> startupNames    // Run-time parameters, that the server sets on every new connection (e.g.
+    public Vector<String> startupValues   // search_path or statement_timeout), see `setParameter`
+}
+
+public p PgOptions.ctor() {
+    this.host = String("127.0.0.1");
+    this.port = PG_DEFAULT_PORT;
+    this.user = String();
+    this.password = String();
+    this.database = String();
+    this.sslMode = PgSslMode::PREFER;
+    this.sslCaFile = String();
+    this.applicationName = String();
+    this.timeoutMillis = 0l;
+    this.initCommands = Vector<String>();
+    this.startupNames = Vector<String>();
+    this.startupValues = Vector<String>();
+}
+
+public p PgOptions.ctor(string host, string user, string password, string database = "") {
+    this.ctor();
+    this.host = String(host);
+    this.user = String(user);
+    this.password = String(password);
+    this.database = String(database);
+}
+
+/**
+ * Adds a statement, that runs on every new connection
+ */
+public p PgOptions.addInitCommand(string sql) {
+    this.initCommands.pushBack(String(sql));
+}
+
+/**
+ * Sets a run-time parameter of the session in the startup message of every new connection, e.g. `search_path` or
+ * `statement_timeout`. It saves a round trip over an init command.
+ */
+public p PgOptions.setParameter(string name, string value) {
+    this.startupNames.pushBack(String(name));
+    this.startupValues.pushBack(String(value));
+}
+
+// ===== Errors =====
+
+/**
+ * Details of the last failed call. For errors of the server, they are the fields of its ErrorResponse message.
+ */
+public type PgError struct {
+    public int code           // SQLSTATE packed into an integer (`pgSqlStateCode`), 0 if the call succeeded
+    public String sqlState    // SQLSTATE, e.g. "23505", "" if the call succeeded
+    public String severity    // "ERROR", "FATAL", "PANIC" (or "WARNING", "NOTICE", ... for notices)
+    public String message     // Primary message
+    public String detail      // Secondary message, e.g. "Key (name)=(x) already exists."
+    public String hint        // Suggestion
+    public String schema      // Schema of the object, that the error is about
+    public String table       // Table of the error
+    public String column      // Column of the error
+    public String dataType    // Data type of the error
+    public String constraint  // Constraint of the error
+    public String where       // Call stack of the error (PL/pgSQL)
+    public unsigned long position // 1-based character position of the error in the statement, 0 if unknown
+}
+
+/**
+ * Resets the error to the state of a successful call
+ */
+public p PgError.clear() {
+    this.code = 0;
+    this.sqlState = String();
+    this.severity = String();
+    this.message = String();
+    this.detail = String();
+    this.hint = String();
+    this.schema = String();
+    this.table = String();
+    this.column = String();
+    this.dataType = String();
+    this.constraint = String();
+    this.where = String();
+    this.position = 0l;
+}
+
+/**
+ * Checks if the last call failed
+ */
+public inline const f<bool> PgError.isSet() {
+    return this.code != 0;
+}
+
+/**
+ * Condition name of the SQLSTATE, e.g. "unique_violation", or "" if it is not known to this client
+ */
+public f<string> PgError.getName() {
+    return pgSqlStateName(this.sqlState);
+}
+
+/**
+ * Condition name of a SQLSTATE, e.g. "unique_violation" for "23505", or "" if it is not known to this client
+ */
+public f<string> getPgErrorName(const String& sqlState) {
+    return pgSqlStateName(sqlState);
+}
+
+/**
+ * The SQLSTATE packed into an integer, which is the code of the `Error` that failed calls return
+ * (`getPgErrorCode(String(PG_UNIQUE_VIOLATION))`)
+ */
+public f<int> getPgErrorCode(const String& sqlState) {
+    return pgSqlStateCode(sqlState);
+}
+
+// ===== Results =====
+
+/**
+ * Description of a column of a result set
+ */
+public type PgColumn struct {
+    public String name            // Column name or alias, the name to look up values with
+    public unsigned long tableOid // OID of the table, 0 if the column is not a plain table column
+    public unsigned int columnId  // Number of the column in its table
+    public unsigned int typeOid   // OID of the data type, one of PG_TYPE_* for common types
+    public int typeSize           // Size of the type in bytes, -1 for variable length types
+    public long typeModifier      // Type modifier, e.g. the length of a varchar(n) plus 4, -1 if none
+}
+
+/**
+ * Integer columns (int2, int4, int8, oid)
+ */
+public const f<bool> PgColumn.isInteger() {
+    return this.typeOid == PG_TYPE_INT2 || this.typeOid == PG_TYPE_INT4 || this.typeOid == PG_TYPE_INT8 || this.typeOid == PG_TYPE_OID;
+}
+
+/**
+ * Numeric columns (integers, numeric, float4 and float8)
+ */
+public const f<bool> PgColumn.isNumeric() {
+    return this.isInteger() || this.typeOid == PG_TYPE_NUMERIC || this.typeOid == PG_TYPE_FLOAT4 || this.typeOid == PG_TYPE_FLOAT8;
+}
+
+/**
+ * Date and time columns (date, time, timetz, timestamp, timestamptz)
+ */
+public const f<bool> PgColumn.isTemporal() {
+    return this.typeOid == PG_TYPE_DATE || this.typeOid == PG_TYPE_TIME || this.typeOid == PG_TYPE_TIMETZ ||
+           this.typeOid == PG_TYPE_TIMESTAMP || this.typeOid == PG_TYPE_TIMESTAMPTZ;
+}
+
+public inline const f<bool> PgColumn.isBoolean() {
+    return this.typeOid == PG_TYPE_BOOL;
+}
+
+public const f<bool> PgColumn.isJson() {
+    return this.typeOid == PG_TYPE_JSON || this.typeOid == PG_TYPE_JSONB;
+}
+
+/**
+ * Binary strings (bytea), whose values `PgValue.getBytes` decodes
+ */
+public inline const f<bool> PgColumn.isBinary() {
+    return this.typeOid == PG_TYPE_BYTEA;
+}
+
+/**
+ * A single value of a result set. All values are kept as text, in the text format of PostgreSQL, e.g. "42", "3.14",
+ * "2026-12-12 08:05:09", "t" for true or "\x0aff" for bytea.
+ */
+public type PgValue struct {
+    public bool isNull
+    public String text // Value as text; empty for NULL
+}
+
+/**
+ * The value as String, "" for NULL
+ */
+public inline const f<String> PgValue.getString() {
+    return this.text;
+}
+
+/**
+ * The value as signed integer, 0 for NULL or if it is no number
+ */
+public const f<long> PgValue.getLong() {
+    if this.isNull || this.text.isEmpty() { return 0l; }
+    long value = 0l;
+    unsafe {
+        value = strtoll(this.text.getRaw(), nil<char**>, 10);
+    }
+    return value;
+}
+
+/**
+ * The value as unsigned integer, 0 for NULL or if it is no number
+ */
+public const f<unsigned long> PgValue.getUnsignedLong() {
+    if this.isNull || this.text.isEmpty() || this.text[0l] == '-' { return 0l; }
+    unsigned long value = 0l;
+    unsafe {
+        value = strtoull(this.text.getRaw(), nil<char**>, 10);
+    }
+    return value;
+}
+
+/**
+ * The value as floating point number, 0.0 for NULL or if it is no number
+ */
+public const f<double> PgValue.getDouble() {
+    if this.isNull || this.text.isEmpty() { return 0.0; }
+    return pgParseDouble(this.text);
+}
+
+/**
+ * The value as boolean: true for "t", "true", "yes", "y", "on" and "1" (PostgreSQL writes boolean columns as "t" and "f"),
+ * false for everything else, including NULL
+ */
+public const f<bool> PgValue.getBool() {
+    if this.isNull { return false; }
+    const String lower = normalizeKey(this.text);
+    return lower == "t" || lower == "true" || lower == "yes" || lower == "y" || lower == "on" || lower == "1";
+}
+
+/**
+ * The value of a bytea column as the bytes it holds
+ */
+public const f<String> PgValue.getBytes() {
+    if this.isNull { return String(); }
+    return pgDecodeBytea(this.text);
+}
+
+/**
+ * The result of a statement: either a result set (columns and rows), or the command tag of a statement, that returns no
+ * rows (`INSERT 0 1`, `CREATE TABLE`).
+ */
+public type PgResult struct {
+    public bool hasResultSet                 // The statement returned rows (SELECT, RETURNING, ...), even if there are none
+    public Vector<PgColumn> columns
+    public Vector<Vector<PgValue>> rows
+    public String commandTag                 // Command tag of the server, e.g. "INSERT 0 1", "UPDATE 3", "SELECT 5"
+    public unsigned long affectedRows        // Rows of INSERT, UPDATE, DELETE, MERGE, SELECT, MOVE, FETCH and COPY, else 0
+}
+
+public inline const f<unsigned long> PgResult.getRowCount() {
+    return this.rows.getSize();
+}
+
+public inline const f<unsigned long> PgResult.getColumnCount() {
+    return this.columns.getSize();
+}
+
+/**
+ * Index of the column with the given name, or -1 if there is none
+ */
+public const f<long> PgResult.getColumnIndex(string name) {
+    for unsigned long i = 0l; i < this.columns.getSize(); i++ {
+        const PgColumn& column = this.columns.get(i);
+        if column.name == name { return cast<long>(i); }
+    }
+    return -1l;
+}
+
+/**
+ * Value of a row and column. Panics if the row or column is out of bounds.
+ */
+public const f<const PgValue&> PgResult.getValue(unsigned long row, unsigned long column) {
+    const Vector<PgValue>& values = this.rows.get(row);
+    return values.get(column);
+}
+
+/**
+ * Value of a row and the column with the given name. Panics if the row is out of bounds or there is no such column.
+ */
+public const f<const PgValue&> PgResult.getValue(unsigned long row, string column) {
+    const long index = this.getColumnIndex(column);
+    if index < 0l { panic(Error("The result has no column with this name")); }
+    return this.getValue(row, cast<unsigned long>(index));
+}
+
+public const f<bool> PgResult.isNull(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.isNull;
+}
+
+public const f<bool> PgResult.isNull(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.isNull;
+}
+
+public const f<String> PgResult.getString(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.text;
+}
+
+public const f<String> PgResult.getString(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.text;
+}
+
+public const f<long> PgResult.getLong(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getLong();
+}
+
+public const f<long> PgResult.getLong(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getLong();
+}
+
+public const f<double> PgResult.getDouble(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getDouble();
+}
+
+public const f<double> PgResult.getDouble(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getDouble();
+}
+
+public const f<bool> PgResult.getBool(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getBool();
+}
+
+public const f<bool> PgResult.getBool(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getBool();
+}
+
+public const f<String> PgResult.getBytes(unsigned long row, unsigned long column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getBytes();
+}
+
+public const f<String> PgResult.getBytes(unsigned long row, string column) {
+    const PgValue& value = this.getValue(row, column);
+    return value.getBytes();
+}
+
+/**
+ * Appends a value as JSON string literal. Bytes from 0x80 on are copied, so valid UTF-8 stays valid.
+ */
+p appendJsonString(String& json, const String& value) {
+    const string hexDigits = "0123456789abcdef";
+    json.append('"');
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const char c = value[i];
+        const unsigned int code = pgByteAt(value, i);
+        if c == '"' {
+            json.append("\\\"");
+        } else if c == '\\' {
+            json.append("\\\\");
+        } else if c == '\n' {
+            json.append("\\n");
+        } else if c == '\r' {
+            json.append("\\r");
+        } else if c == '\t' {
+            json.append("\\t");
+        } else if code < 0x20u {
+            json.append("\\u00");
+            json.append(hexDigits[code >> 4]);
+            json.append(hexDigits[code & 0xFu]);
+        } else {
+            json.append(c);
+        }
+    }
+    json.append('"');
+}
+
+/**
+ * Checks if a text is an integer, that a JavaScript number holds exactly
+ */
+f<bool> isSafeJsonInteger(const String& text) {
+    if text.isEmpty() { return false; }
+    const bool negative = text[0l] == '-';
+    const unsigned long start = negative ? 1l : 0l;
+    if text.getLength() == start || text.getLength() - start > 16l { return false; }
+    unsigned long value = 0l;
+    for unsigned long i = start; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c < '0' || c > '9' { return false; }
+        value = value * 10l + cast<unsigned long>(cast<unsigned int>(c) - cast<unsigned int>('0'));
+    }
+    return value <= MAX_SAFE_JSON_INTEGER;
+}
+
+/**
+ * Checks if a text of a numeric column is a finite number (not NaN, Infinity or -Infinity), which JSON can represent
+ */
+f<bool> isJsonNumber(const String& text) {
+    if text.isEmpty() { return false; }
+    const char first = text[text.getLength() - 1l];
+    return (first >= '0' && first <= '9') || first == '.';
+}
+
+/**
+ * Appends a value as JSON, typed by its column
+ */
+p appendJsonValue(String& json, const PgColumn& column, const PgValue& value) {
+    if value.isNull {
+        json.append("null");
+    } else if column.isBoolean() {
+        json.append(value.getBool() ? "true" : "false");
+    } else if column.isInteger() {
+        // Integers beyond 2^53 would lose precision as JavaScript numbers, so they are strings
+        if isSafeJsonInteger(value.text) { pgAppendBytes(json, value.text); } else { appendJsonString(json, value.text); }
+    } else if column.isNumeric() {
+        if isJsonNumber(value.text) { pgAppendBytes(json, value.text); } else { appendJsonString(json, value.text); }
+    } else if column.isJson() {
+        pgAppendBytes(json, value.text);
+    } else {
+        appendJsonString(json, value.text);
+    }
+}
+
+/**
+ * A row as JSON object, with the column names as keys. Booleans are JSON booleans, integers, numerics and floating point
+ * numbers are JSON numbers (integers beyond 2^53, NaN and Infinity strings), json and jsonb columns are embedded, NULL is
+ * null and everything else (strings, dates and times as in the text format, arrays, bytea) is a string.
+ */
+public const f<String> PgResult.rowToJson(unsigned long row) {
+    String json = String("{");
+    const Vector<PgValue>& values = this.rows.get(row);
+    for unsigned long i = 0l; i < this.columns.getSize(); i++ {
+        if i > 0l { json.append(','); }
+        const PgColumn& column = this.columns.get(i);
+        appendJsonString(json, column.name);
+        json.append(':');
+        appendJsonValue(json, column, values.get(i));
+    }
+    json.append('}');
+    return json;
+}
+
+/**
+ * All rows as JSON array of objects, see `rowToJson`
+ */
+public const f<String> PgResult.toJson() {
+    String json = String("[");
+    for unsigned long i = 0l; i < this.rows.getSize(); i++ {
+        if i > 0l { json.append(','); }
+        const String row = this.rowToJson(i);
+        pgAppendBytes(json, row);
+    }
+    json.append(']');
+    return json;
+}
+
+// ===== Parameters =====
+
+/**
+ * Kinds of parameter values
+ */
+public type PgParamKind enum {
+    NULL = 0,
+    INTEGER = 1,
+    UNSIGNED = 2,
+    DOUBLE = 3,
+    BOOL = 4,
+    TEXT = 5,
+    BLOB = 6
+}
+
+/**
+ * A value for a `$n` placeholder of a statement. The server receives it as text, with the data type of the kind (bigint,
+ * numeric, double precision, boolean, bytea), and `NULL` and strings without a type, so that the server infers the type
+ * from the statement (e.g. a date or jsonb column).
+ */
+public type PgParam struct {
+    public PgParamKind kind
+    public long intValue        // INTEGER, UNSIGNED (bits of the unsigned value), BOOL (0 or 1)
+    public double doubleValue   // DOUBLE
+    public String text          // TEXT, BLOB
+}
+
+/**
+ * NULL
+ */
+public p PgParam.ctor() {
+    this.kind = PgParamKind::NULL;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = String();
+}
+
+public p PgParam.ctor(int value) {
+    this.ctor(cast<long>(value));
+}
+
+public p PgParam.ctor(long value) {
+    this.kind = PgParamKind::INTEGER;
+    this.intValue = value;
+    this.doubleValue = 0.0;
+    this.text = String();
+}
+
+public p PgParam.ctor(bool value) {
+    this.kind = PgParamKind::BOOL;
+    this.intValue = value ? 1l : 0l;
+    this.doubleValue = 0.0;
+    this.text = String();
+}
+
+public p PgParam.ctor(double value) {
+    this.kind = PgParamKind::DOUBLE;
+    this.intValue = 0l;
+    this.doubleValue = value;
+    this.text = String();
+}
+
+public p PgParam.ctor(string value) {
+    this.kind = PgParamKind::TEXT;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = String(value);
+}
+
+public p PgParam.ctor(const String& value) {
+    this.kind = PgParamKind::TEXT;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = value;
+}
+
+/**
+ * A NULL parameter
+ */
+public f<PgParam> pgNull() {
+    return PgParam();
+}
+
+/**
+ * An unsigned integer parameter (for values beyond the range of bigint, which the server reads as numeric)
+ */
+public f<PgParam> pgUnsigned(unsigned long value) {
+    PgParam param = PgParam(cast<long>(value));
+    param.kind = PgParamKind::UNSIGNED;
+    return param;
+}
+
+/**
+ * A parameter with binary data (for bytea columns)
+ */
+public f<PgParam> pgBlob(const String& data) {
+    PgParam param = PgParam(data);
+    param.kind = PgParamKind::BLOB;
+    return param;
+}
+
+/**
+ * The text of the parameter as sent to the server
+ */
+f<String> PgParam.toText() {
+    switch this.kind {
+        case PgParamKind::INTEGER: { return pgFormatSigned(this.intValue); }
+        case PgParamKind::UNSIGNED: { return pgFormatUnsigned(cast<unsigned long>(this.intValue)); }
+        case PgParamKind::DOUBLE: { return pgFormatDouble(this.doubleValue); }
+        case PgParamKind::BOOL: { return String(this.intValue != 0l ? "t" : "f"); }
+        case PgParamKind::BLOB: { return pgByteaHex(this.text); }
+        default: { return this.text; }
+    }
+}
+
+/**
+ * The OID of the data type the parameter is sent with, 0 to let the server infer it
+ */
+f<unsigned int> PgParam.typeOid() {
+    switch this.kind {
+        case PgParamKind::INTEGER: { return PG_TYPE_INT8; }
+        case PgParamKind::UNSIGNED: { return PG_TYPE_NUMERIC; }
+        case PgParamKind::DOUBLE: { return PG_TYPE_FLOAT8; }
+        case PgParamKind::BOOL: { return PG_TYPE_BOOL; }
+        case PgParamKind::BLOB: { return PG_TYPE_BYTEA; }
+        default: { return 0u; }
+    }
+}
+
+/**
+ * Quotes a string as SQL string literal. Prefer the parameters of the query methods.
+ */
+public f<String> pgQuote(const String& value) {
+    return pgQuoteString(value);
+}
+
+/**
+ * Quotes an identifier (e.g. a table or column name) with double quotes, for names that cannot be parameters
+ */
+public f<String> pgQuoteName(const String& name) {
+    return pgQuoteIdentifier(name);
+}
+
+// ===== Prepared statements =====
+
+/**
+ * A server-side prepared statement, see `PgConnection.prepare`
+ */
+public type PgStatement struct {
+    public String name
+    public String sql
+    public Vector<unsigned int> paramTypes // OIDs of the parameters, as the server inferred them
+    public Vector<PgColumn> columns        // Columns of the result set, empty if the statement returns no rows
+}
+
+public inline const f<unsigned long> PgStatement.getParamCount() {
+    return this.paramTypes.getSize();
+}
+
+// ===== Transport =====
+
+/**
+ * The byte stream to the server: a TCP socket, optionally with TLS on top
+ */
+type PgTransport struct {
+    Socket sock
+    Ssl ssl
+    SslCtx sslCtx
+    bool open
+}
+
+p PgTransport.ctor() {
+    this.sock = Socket{};
+    this.ssl = nil<Ssl>;
+    this.sslCtx = nil<SslCtx>;
+    this.open = false;
+}
+
+f<long> PgTransport.read(byte* buffer, long size) {
+    if this.ssl != nil<Ssl> { return sslRead(this.ssl, buffer, size); }
+    return this.sock.read(buffer, size);
+}
+
+f<bool> PgTransport.writeAll(byte* content, unsigned long size) {
+    if this.ssl == nil<Ssl> { return this.sock.writeAll(content, size); }
+    unsigned long written = 0l;
+    while written < size {
+        long count = 0l;
+        unsafe {
+            count = sslWrite(this.ssl, content + written, cast<long>(size - written));
+        }
+        if count <= 0l { return false; }
+        written += cast<unsigned long>(count);
+    }
+    return true;
+}
+
+p PgTransport.close() {
+    if this.ssl != nil<Ssl> {
+        sslShutdown(this.ssl);
+        sslFree(this.ssl);
+        this.ssl = nil<Ssl>;
+    }
+    if this.sslCtx != nil<SslCtx> {
+        sslCtxFree(this.sslCtx);
+        this.sslCtx = nil<SslCtx>;
+    }
+    if this.open {
+        const bool _ = this.sock.close();
+        this.open = false;
+    }
+}
+
+// ===== Connection =====
+
+/**
+ * A connection to a PostgreSQL server. Connect it with `connect` and close it with `close` when done; it is not closed
+ * automatically. A connection must only be used by one thread at a time (use a `PgPool` to share connections).
+ */
+public type PgConnection struct {
+    public PgError lastError          // Details of the last failed call
+    public PgError lastNotice         // The last notice or warning of the server (e.g. from RAISE NOTICE)
+    public String serverVersion       // Version of the server, e.g. "17.2"
+    public unsigned long processId    // Process id of the backend (for pg_cancel_backend)
+    public bool secure                // The connection uses TLS
+    public long lastUsedMillis        // Time of the last call, in milliseconds since the epoch
+    public Vector<String> parameterNames  // Run-time parameters, that the server reported, see `getParameter`
+    public Vector<String> parameterValues
+    PgTransport transport
+    String readBuffer
+    unsigned long readPos
+    unsigned int messageType          // Type of the message, that `readMessage` read last
+    unsigned int transactionStatus    // 'I' (idle), 'T' (in a transaction) or 'E' (in a failed transaction)
+    unsigned long statementCounter
+    bool broken
+    PgOptions options
+}
+
+public p PgConnection.ctor() {
+    this.lastError = PgError{};
+    this.lastError.clear();
+    this.lastNotice = PgError{};
+    this.lastNotice.clear();
+    this.serverVersion = String();
+    this.processId = 0l;
+    this.secure = false;
+    this.lastUsedMillis = 0l;
+    this.parameterNames = Vector<String>();
+    this.parameterValues = Vector<String>();
+    this.transport = PgTransport();
+    this.readBuffer = String();
+    this.readPos = 0l;
+    this.messageType = 0u;
+    this.transactionStatus = 0x49u;
+    this.statementCounter = 0l;
+    this.broken = false;
+    this.options = PgOptions();
+}
+
+/**
+ * Checks if the connection is open and usable
+ */
+public inline const f<bool> PgConnection.isConnected() {
+    return this.transport.open && !this.broken;
+}
+
+/**
+ * Checks if a transaction is open (after BEGIN, until COMMIT or ROLLBACK), also if it failed and waits for a ROLLBACK
+ */
+public inline const f<bool> PgConnection.isInTransaction() {
+    return this.transactionStatus == 0x54u || this.transactionStatus == 0x45u;
+}
+
+/**
+ * Checks if the open transaction is in the failed state, in which the server rejects everything but ROLLBACK
+ */
+public inline const f<bool> PgConnection.isTransactionFailed() {
+    return this.transactionStatus == 0x45u;
+}
+
+/**
+ * Value of a run-time parameter, that the server reported (e.g. "server_version", "server_encoding", "TimeZone",
+ * "standard_conforming_strings"), or "" if it did not
+ */
+public f<String> PgConnection.getParameter(string name) {
+    for unsigned long i = 0l; i < this.parameterNames.getSize(); i++ {
+        if this.parameterNames.get(i) == name { return this.parameterValues.get(i); }
+    }
+    return String();
+}
+
+/**
+ * Records an error in lastError and returns it as Result
+ */
+f<Result<T>> PgConnection.fail<T>(string sqlState, string message, string staticMessage) {
+    this.lastError.clear();
+    this.lastError.sqlState = String(sqlState);
+    this.lastError.code = pgSqlStateCode(this.lastError.sqlState);
+    this.lastError.severity = String("ERROR");
+    this.lastError.message = String(message);
+    return err<T>(this.lastError.code, staticMessage);
+}
+
+/**
+ * Marks the connection as lost after a failed read or write
+ */
+f<Result<T>> PgConnection.lost<T>(string message) {
+    this.broken = true;
+    this.transport.close();
+    return this.fail<T>(PG_CONNECTION_FAILURE, message, MSG_CONNECTION_LOST);
+}
+
+/**
+ * Records a malformed message, after which the connection is no longer usable
+ */
+f<Result<T>> PgConnection.malformed<T>(string message) {
+    this.broken = true;
+    this.transport.close();
+    return this.fail<T>(PG_PROTOCOL_VIOLATION, message, MSG_MALFORMED);
+}
+
+/**
+ * Reads the fields of an ErrorResponse or NoticeResponse message into an error
+ */
+p readErrorFields(const String& body, PgError& target) {
+    target.clear();
+    PgReader reader = PgReader(body);
+    while !reader.atEnd() {
+        const unsigned int field = reader.u8();
+        if field == 0u { break; }
+        const String value = reader.cstring();
+        switch field {
+            case 0x53u: { if target.severity.isEmpty() { target.severity = value; } } // 'S' (localized)
+            case 0x56u: { target.severity = value; }          // 'V' (not localized)
+            case 0x43u: { target.sqlState = value; }          // 'C'
+            case 0x4Du: { target.message = value; }           // 'M'
+            case 0x44u: { target.detail = value; }            // 'D'
+            case 0x48u: { target.hint = value; }              // 'H'
+            case 0x50u: { target.position = cast<unsigned long>(pgParseDouble(value)); } // 'P'
+            case 0x73u: { target.schema = value; }            // 's'
+            case 0x74u: { target.table = value; }             // 't'
+            case 0x63u: { target.column = value; }            // 'c'
+            case 0x64u: { target.dataType = value; }          // 'd'
+            case 0x6Eu: { target.constraint = value; }        // 'n'
+            case 0x57u: { target.where = value; }             // 'W'
+            default: {}
+        }
+    }
+    if target.sqlState.isEmpty() { target.sqlState = String("XX000"); }
+    target.code = pgSqlStateCode(target.sqlState);
+}
+
+/**
+ * Records the error of an ErrorResponse message
+ */
+f<Result<T>> PgConnection.serverError<T>(const String& body) {
+    readErrorFields(body, this.lastError);
+    return err<T>(this.lastError.code, MSG_SERVER_ERROR);
+}
+
+/**
+ * Makes sure, that at least `count` unread bytes are in the read buffer
+ */
+f<bool> PgConnection.fill(unsigned long count) {
+    while this.readBuffer.getLength() - this.readPos < count {
+        // Drop the consumed part, before the buffer grows
+        if this.readPos > 0l {
+            this.readBuffer = this.readBuffer.getSubstring(this.readPos);
+            this.readPos = 0l;
+        }
+        byte[16384] chunk;
+        long bytesRead = 0l;
+        unsafe {
+            bytesRead = this.transport.read(cast<byte*>(&chunk), cast<long>(READ_CHUNK_SIZE));
+            if bytesRead > 0l {
+                this.readBuffer.append(cast<string>(&chunk), cast<unsigned long>(bytesRead));
+            }
+        }
+        if bytesRead <= 0l { return false; }
+    }
+    return true;
+}
+
+/**
+ * Reads the next message and returns its body, its type is in `messageType` afterwards. Asynchronous messages (notices,
+ * run-time parameter changes, notifications) can arrive at any time; they are handled here and skipped.
+ */
+f<Result<String>> PgConnection.readMessage() {
+    if !this.transport.open { return this.fail<String>(PG_CONNECTION_DOES_NOT_EXIST, MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    while true {
+        if !this.fill(5l) { return this.lost<String>("The server closed the connection or did not answer in time"); }
+        const unsigned int msgType = pgByteAt(this.readBuffer, this.readPos);
+        const unsigned long length = (cast<unsigned long>(pgByteAt(this.readBuffer, this.readPos + 1l)) << 24l) |
+                                     (cast<unsigned long>(pgByteAt(this.readBuffer, this.readPos + 2l)) << 16l) |
+                                     (cast<unsigned long>(pgByteAt(this.readBuffer, this.readPos + 3l)) << 8l) |
+                                     cast<unsigned long>(pgByteAt(this.readBuffer, this.readPos + 4l));
+        if length < 4l || length - 4l > MAX_MESSAGE_SIZE { return this.malformed<String>("Invalid message length"); }
+        const unsigned long bodyLength = length - 4l;
+        // The header stays in the buffer until the whole message is there, so a refill does not lose it
+        if !this.fill(5l + bodyLength) { return this.lost<String>("The server closed the connection in the middle of a message"); }
+        String body = String();
+        if bodyLength > 0l { pgAppendBytes(body, this.readBuffer.getSubstring(this.readPos + 5l, cast<long>(bodyLength))); }
+        this.readPos += 5l + bodyLength;
+        this.messageType = msgType;
+
+        if msgType == MSG_NOTICE_RESPONSE {
+            readErrorFields(body, this.lastNotice);
+            continue;
+        }
+        if msgType == MSG_PARAMETER_STATUS {
+            PgReader reader = PgReader(body);
+            const String name = reader.cstring();
+            const String value = reader.cstring();
+            this.setParameterValue(name, value);
+            continue;
+        }
+        if msgType == MSG_NOTIFICATION_RESPONSE { continue; }
+        return ok(body);
+    }
+    return ok(String());
+}
+
+/**
+ * Remembers the value of a run-time parameter, that the server reported
+ */
+p PgConnection.setParameterValue(const String& name, const String& value) {
+    if name == "server_version" { this.serverVersion = value; }
+    for unsigned long i = 0l; i < this.parameterNames.getSize(); i++ {
+        if this.parameterNames.get(i) == name {
+            this.parameterValues[i] = value;
+            return;
+        }
+    }
+    this.parameterNames.pushBack(name);
+    this.parameterValues.pushBack(value);
+}
+
+/**
+ * Sends bytes to the server
+ */
+f<Result<bool>> PgConnection.send(const String& data) {
+    if !this.transport.open { return this.fail<bool>(PG_CONNECTION_DOES_NOT_EXIST, MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    bool written = false;
+    unsafe {
+        written = this.transport.writeAll(cast<byte*>(data.getRaw()), data.getLength());
+    }
+    if !written { return this.lost<bool>("Could not send to the server"); }
+    return ok(true);
+}
+
+/**
+ * Starts a command: checks the connection and clears the last error. Sends the messages if there are any.
+ */
+f<Result<bool>> PgConnection.startCommand(const String& messages) {
+    if !this.isConnected() { return this.fail<bool>(PG_CONNECTION_DOES_NOT_EXIST, MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    this.lastError.clear();
+    this.lastUsedMillis = getCurrentMillis();
+    return this.send(messages);
+}
+
+/**
+ * Reads the number of affected rows from a command tag: the last word of the tags of INSERT, UPDATE, DELETE, MERGE, SELECT,
+ * MOVE, FETCH and COPY
+ */
+f<unsigned long> affectedRowsOfTag(const String& tag) {
+    if !(tag.startsWith("INSERT ") || tag.startsWith("UPDATE ") || tag.startsWith("DELETE ") || tag.startsWith("MERGE ") ||
+         tag.startsWith("SELECT ") || tag.startsWith("MOVE ") || tag.startsWith("FETCH ") || tag.startsWith("COPY ")) {
+        return 0l;
+    }
+    const long space = tag.rfind(' ');
+    if space < 0l { return 0l; }
+    unsigned long count = 0l;
+    for unsigned long i = cast<unsigned long>(space) + 1l; i < tag.getLength(); i++ {
+        const char c = tag[i];
+        if c < '0' || c > '9' { return 0l; }
+        count = count * 10l + cast<unsigned long>(cast<unsigned int>(c) - cast<unsigned int>('0'));
+    }
+    return count;
+}
+
+/**
+ * Reads the columns of a RowDescription message
+ */
+f<Vector<PgColumn>> readRowDescription(const String& body) {
+    PgReader reader = PgReader(body);
+    const unsigned long count = cast<unsigned long>(reader.u16());
+    Vector<PgColumn> columns = Vector<PgColumn>();
+    for unsigned long i = 0l; i < count && !reader.failed; i++ {
+        PgColumn column = PgColumn{};
+        column.name = reader.cstring();
+        column.tableOid = reader.u32();
+        column.columnId = reader.u16();
+        column.typeOid = cast<unsigned int>(reader.u32());
+        column.typeSize = reader.i16();
+        column.typeModifier = reader.i32();
+        const unsigned int _format = reader.u16();
+        columns.pushBack(column);
+    }
+    return columns;
+}
+
+/**
+ * Reads the values of a DataRow message
+ */
+f<Vector<PgValue>> readDataRow(const String& body) {
+    PgReader reader = PgReader(body);
+    const unsigned long count = cast<unsigned long>(reader.u16());
+    Vector<PgValue> values = Vector<PgValue>(count);
+    for unsigned long i = 0l; i < count && !reader.failed; i++ {
+        PgValue value = PgValue{};
+        const long length = reader.i32();
+        value.isNull = length < 0l;
+        value.text = value.isNull ? String() : reader.bytes(cast<unsigned long>(length));
+        values.pushBack(value);
+    }
+    return values;
+}
+
+/**
+ * Reads the responses to a command until ReadyForQuery: results (a result set or a command tag per statement) and the
+ * first error. After an error the server skips the rest of the command, and everything up to ReadyForQuery is read as well,
+ * so the connection is usable afterwards.
+ *
+ * @return All results, or the error of the first statement, that failed
+ */
+f<Result<Vector<PgResult>>> PgConnection.readResults() {
+    Vector<PgResult> results = Vector<PgResult>();
+    PgResult current = PgResult{};
+    bool failed = false;
+    while true {
+        Result<String> messageResult = this.readMessage();
+        if messageResult.isErr() { return err<Vector<PgResult>>(messageResult.getErr()); }
+        const String body = messageResult.unwrap();
+        const unsigned int msgType = this.messageType;
+        if msgType == MSG_READY_FOR_QUERY {
+            this.transactionStatus = body.isEmpty() ? 0x49u : pgByteAt(body, 0l);
+            if failed { return err<Vector<PgResult>>(this.lastError.code, MSG_SERVER_ERROR); }
+            return ok(results);
+        } else if msgType == MSG_ROW_DESCRIPTION {
+            current = PgResult{};
+            current.hasResultSet = true;
+            current.columns = readRowDescription(body);
+        } else if msgType == MSG_DATA_ROW {
+            if !failed { current.rows.pushBack(readDataRow(body)); }
+        } else if msgType == MSG_COMMAND_COMPLETE {
+            PgReader reader = PgReader(body);
+            current.commandTag = reader.cstring();
+            current.affectedRows = affectedRowsOfTag(current.commandTag);
+            results.pushBack(current);
+            current = PgResult{};
+        } else if msgType == MSG_EMPTY_QUERY {
+            results.pushBack(PgResult{});
+        } else if msgType == MSG_ERROR_RESPONSE {
+            if !failed {
+                readErrorFields(body, this.lastError);
+                failed = true;
+            }
+            current = PgResult{};
+        } else if msgType == MSG_COPY_IN_RESPONSE {
+            // COPY FROM STDIN is not supported: make the server abort the statement
+            PgWriter reason = PgWriter();
+            reason.cstring("COPY FROM STDIN is not supported by this client");
+            const String message = pgFrame(MSG_COPY_FAIL, reason.data);
+            const Result<bool> sent = this.send(message);
+            if sent.isErr() { return err<Vector<PgResult>>(sent.getErr()); }
+        }
+        // Everything else (ParseComplete, BindComplete, CloseComplete, NoData, ParameterDescription, PortalSuspended and the
+        // data of COPY TO STDOUT) needs no action
+    }
+    return ok(results);
+}
+
+// ----- Connection phase -----
+
+/**
+ * Points the trust store of a TLS context at the given CA file, or at the CA certificates of the system
+ */
+f<bool> loadTrustStore(SslCtx ctx, const String& caFile) {
+    if !caFile.isEmpty() { return sslCtxLoadVerifyLocations(ctx, caFile.getRaw()); }
+    if !sslCtxSetDefaultVerifyPaths(ctx) { return false; }
+    if fileExists(sslDefaultCertFile()) { return true; }
+    // OpenSSL may have been built for a distribution, that keeps the CA bundle elsewhere
+    foreach const string caBundle : [
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL 7
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/ssl/cert.pem"                                  // Alpine, macOS
+    ] {
+        if fileExists(caBundle) { return sslCtxLoadVerifyLocations(ctx, caBundle); }
+    }
+    return true;
+}
+
+/**
+ * Upgrades the connection to TLS, after the server agreed to the SSL request
+ */
+f<Result<bool>> PgConnection.startTls() {
+    SslCtx ctx = sslCtxNewClient();
+    if ctx == nil<SslCtx> { return this.fail<bool>(PG_UNABLE_TO_CONNECT, "Could not create the TLS context", MSG_TLS); }
+    this.transport.sslCtx = ctx;
+    const bool verify = this.options.sslMode == PgSslMode::VERIFY_CA || this.options.sslMode == PgSslMode::VERIFY_FULL;
+    if verify {
+        if !loadTrustStore(ctx, this.options.sslCaFile) {
+            return this.fail<bool>(PG_UNABLE_TO_CONNECT, "Could not load the trusted CA certificates", MSG_TLS);
+        }
+        sslCtxSetVerifyPeer(ctx);
+    }
+    Ssl ssl = sslNew(ctx);
+    if ssl == nil<Ssl> { return this.fail<bool>(PG_UNABLE_TO_CONNECT, "Could not create the TLS connection", MSG_TLS); }
+    sslSetFd(ssl, this.transport.sock.getConnFd());
+    if this.options.sslMode == PgSslMode::VERIFY_FULL { sslSetExpectedHost(ssl, this.options.host.getRaw()); }
+    if !sslConnect(ssl) {
+        const string reason = sslVerifyResultOk(ssl) ? "The TLS handshake failed" : "The TLS certificate of the server could not be verified";
+        sslFree(ssl);
+        return this.fail<bool>(PG_UNABLE_TO_CONNECT, reason, MSG_TLS);
+    }
+    this.transport.ssl = ssl;
+    this.secure = true;
+    return ok(true);
+}
+
+/**
+ * Asks the server for TLS and upgrades the connection if it agrees
+ */
+f<Result<bool>> PgConnection.negotiateTls() {
+    PgWriter request = PgWriter();
+    request.u32(8l);
+    request.u32(PG_SSL_REQUEST_CODE);
+    const Result<bool> sent = this.send(request.data);
+    if sent.isErr() { return sent; }
+    if !this.fill(1l) { return this.lost<bool>("The server closed the connection during the TLS negotiation"); }
+    const unsigned int answer = pgByteAt(this.readBuffer, this.readPos);
+    this.readPos++;
+    if answer == 0x53u { // 'S'
+        if this.readBuffer.getLength() > this.readPos { return this.malformed<bool>("Unexpected data before the TLS handshake"); }
+        return this.startTls();
+    }
+    if answer == 0x4Eu || answer == MSG_ERROR_RESPONSE { // 'N' or an error of a server, that does not know the request
+        if this.options.sslMode == PgSslMode::PREFER {
+            // The server stays on the same connection after 'N'; an error closes it, so reconnecting is up to the caller
+            if answer == 0x4Eu { return ok(true); }
+            return this.lost<bool>("The server does not support TLS and closed the connection, try sslMode DISABLE");
+        }
+        return this.fail<bool>(PG_UNABLE_TO_CONNECT, "The server does not support TLS, but the TLS mode requires it", MSG_TLS);
+    }
+    return this.malformed<bool>("Unexpected answer to the SSL request");
+}
+
+/**
+ * Sends a message of the authentication exchange
+ */
+f<Result<bool>> PgConnection.sendPassword(const String& body) {
+    return this.send(pgFrame(MSG_PASSWORD, body));
+}
+
+/**
+ * The connection phase: TLS, startup message, authentication and the messages until the server is ready
+ */
+f<Result<bool>> PgConnection.handshake() {
+    if this.options.sslMode != PgSslMode::DISABLE {
+        const Result<bool> negotiated = this.negotiateTls();
+        if negotiated.isErr() { return negotiated; }
+    }
+
+    // Startup message: no type byte, the length first
+    PgWriter startup = PgWriter();
+    startup.u32(PG_PROTOCOL_VERSION);
+    startup.cstring("user");
+    startup.cstring(this.options.user);
+    if !this.options.database.isEmpty() {
+        startup.cstring("database");
+        startup.cstring(this.options.database);
+    }
+    startup.cstring("client_encoding");
+    startup.cstring("UTF8");
+    if !this.options.applicationName.isEmpty() {
+        startup.cstring("application_name");
+        startup.cstring(this.options.applicationName);
+    }
+    for unsigned long i = 0l; i < this.options.startupNames.getSize(); i++ {
+        startup.cstring(this.options.startupNames.get(i));
+        startup.cstring(this.options.startupValues.get(i));
+    }
+    startup.u8(0u);
+    PgWriter startupMessage = PgWriter();
+    startupMessage.u32(startup.data.getLength() + 4l);
+    startupMessage.bytes(startup.data);
+    const Result<bool> sent = this.send(startupMessage.data);
+    if sent.isErr() { return sent; }
+
+    // Authentication, then parameters and the key data, until the server is ready for queries
+    String scramNonce = String();
+    String scramSignature = String();
+    while true {
+        Result<String> messageResult = this.readMessage();
+        if messageResult.isErr() { return err<bool>(messageResult.getErr()); }
+        const String body = messageResult.unwrap();
+        const unsigned int msgType = this.messageType;
+        if msgType == MSG_ERROR_RESPONSE {
+            return this.serverError<bool>(body);
+        } else if msgType == MSG_BACKEND_KEY_DATA {
+            PgReader reader = PgReader(body);
+            this.processId = reader.u32();
+        } else if msgType == MSG_READY_FOR_QUERY {
+            this.transactionStatus = body.isEmpty() ? 0x49u : pgByteAt(body, 0l);
+            return ok(true);
+        } else if msgType == MSG_AUTHENTICATION {
+            PgReader reader = PgReader(body);
+            const unsigned long method = reader.u32();
+            if method == AUTH_OK {
+                // Nothing to do, the parameters follow
+            } else if method == AUTH_CLEARTEXT_PASSWORD {
+                PgWriter password = PgWriter();
+                password.cstring(this.options.password);
+                const Result<bool> passwordSent = this.sendPassword(password.data);
+                if passwordSent.isErr() { return passwordSent; }
+            } else if method == AUTH_MD5_PASSWORD {
+                const String salt = reader.bytes(4l);
+                PgWriter password = PgWriter();
+                password.cstring(pgMd5Password(this.options.user, this.options.password, salt));
+                const Result<bool> passwordSent = this.sendPassword(password.data);
+                if passwordSent.isErr() { return passwordSent; }
+            } else if method == AUTH_SASL {
+                bool supported = false;
+                while !reader.atEnd() {
+                    const String mechanism = reader.cstring();
+                    if mechanism == SASL_SCRAM_SHA_256 { supported = true; }
+                    if mechanism.isEmpty() { break; }
+                }
+                if !supported {
+                    return this.fail<bool>(PG_FEATURE_NOT_SUPPORTED, "The server offers no supported SASL mechanism (only SCRAM-SHA-256 is)", MSG_AUTH);
+                }
+                scramNonce = pgScramNonce();
+                String clientFirst = String("n,,");
+                pgAppendBytes(clientFirst, pgScramClientFirstBare(String(), scramNonce));
+                PgWriter response = PgWriter();
+                response.cstring(SASL_SCRAM_SHA_256);
+                response.i32(cast<long>(clientFirst.getLength()));
+                response.bytes(clientFirst);
+                const Result<bool> responseSent = this.sendPassword(response.data);
+                if responseSent.isErr() { return responseSent; }
+            } else if method == AUTH_SASL_CONTINUE {
+                const String serverFirst = reader.rest();
+                Result<String> clientFinal = pgScramClientFinal(this.options.password, String(), scramNonce, serverFirst, scramSignature);
+                if clientFinal.isErr() {
+                    return this.fail<bool>("28000", clientFinal.getErr().getMessage(), MSG_AUTH);
+                }
+                const Result<bool> responseSent = this.sendPassword(clientFinal.unwrap());
+                if responseSent.isErr() { return responseSent; }
+            } else if method == AUTH_SASL_FINAL {
+                const String serverFinal = reader.rest();
+                if pgScramAttribute(serverFinal, 'v') != scramSignature || scramSignature.isEmpty() {
+                    return this.fail<bool>("28000", "The server could not prove that it knows the password (invalid SCRAM signature)", MSG_AUTH);
+                }
+            } else {
+                return this.fail<bool>(PG_FEATURE_NOT_SUPPORTED, "The server requires an unsupported authentication method (GSSAPI, SSPI, Kerberos or certificate)", MSG_AUTH);
+            }
+        }
+    }
+    return ok(true);
+}
+
+/**
+ * Opens the connection to the server and logs in
+ *
+ * @param options Connection options
+ * @return true, or an error (with the details in lastError)
+ */
+public f<Result<bool>> PgConnection.connect(const PgOptions& options) {
+    if this.transport.open { this.close(); }
+    this.options = options;
+    this.lastError.clear();
+    this.broken = false;
+    this.secure = false;
+    this.readBuffer.clear();
+    this.readPos = 0l;
+    this.transactionStatus = 0x49u;
+    this.parameterNames = Vector<String>();
+    this.parameterValues = Vector<String>();
+
+    Result<Socket> socketResult = openClientSocket(options.host.getRaw(), options.port);
+    if socketResult.isErr() {
+        return this.fail<bool>(PG_UNABLE_TO_CONNECT, socketResult.getErr().getMessage(), MSG_CONNECT);
+    }
+    this.transport.sock = socketResult.unwrap();
+    this.transport.open = true;
+    if options.timeoutMillis > 0l { const bool _ = this.transport.sock.setTimeout(options.timeoutMillis); }
+
+    Result<bool> loggedIn = this.handshake();
+    if loggedIn.isErr() {
+        this.transport.close();
+        return loggedIn;
+    }
+
+    // Statements for every new connection
+    for unsigned long i = 0l; i < options.initCommands.getSize(); i++ {
+        Result<PgResult> initResult = this.query(options.initCommands.get(i));
+        if initResult.isErr() {
+            this.close();
+            return err<bool>(initResult.getErr());
+        }
+    }
+    this.lastUsedMillis = getCurrentMillis();
+    return ok(true);
+}
+
+/**
+ * Closes the connection. Safe to call more than once.
+ */
+public p PgConnection.close() {
+    if this.transport.open && !this.broken {
+        // Say goodbye, the server does not answer
+        const Result<bool> _ = this.send(pgFrame(MSG_TERMINATE, String()));
+    }
+    this.transport.close();
+    this.broken = false;
+}
+
+/**
+ * Forgets the connection without closing it, after it was handed over to another owner (e.g. a pool)
+ */
+p PgConnection.detach() {
+    this.transport = PgTransport();
+    this.broken = false;
+}
+
+// ----- Commands -----
+
+/**
+ * Runs a statement (or several, separated by semicolons) with the simple query protocol and returns its result. If
+ * several statements run, the result of the first one is returned and the others are read and discarded; the call fails if
+ * any of them fails. Use `queryAll` to get the results of all statements. Statements, that run in one call, form an
+ * implicit transaction (unless they contain transaction control commands).
+ *
+ * @param sql Statement
+ * @return Result of the (first) statement
+ */
+public f<Result<PgResult>> PgConnection.query(const String& sql) {
+    Result<Vector<PgResult>> resultsResult = this.queryAll(sql);
+    if resultsResult.isErr() { return err<PgResult>(resultsResult.getErr()); }
+    Vector<PgResult> results = resultsResult.unwrap();
+    if results.isEmpty() { return ok(PgResult{}); }
+    return ok(results.get(0l));
+}
+
+public f<Result<PgResult>> PgConnection.query(string sql) {
+    return this.query(String(sql));
+}
+
+/**
+ * Runs one or more statements, separated by semicolons, and returns the results of all of them. Fails with the error of
+ * the first statement, that fails; the following ones do not run. The statements must not have parameters.
+ */
+public f<Result<Vector<PgResult>>> PgConnection.queryAll(const String& sql) {
+    PgWriter body = PgWriter();
+    body.cstring(sql);
+    const Result<bool> started = this.startCommand(pgFrame(MSG_QUERY, body.data));
+    if started.isErr() { return err<Vector<PgResult>>(started.getErr()); }
+    return this.readResults();
+}
+
+public f<Result<Vector<PgResult>>> PgConnection.queryAll(string sql) {
+    return this.queryAll(String(sql));
+}
+
+/**
+ * Builds the Bind message: portal "", the given statement, the parameters as text and results in the text format
+ */
+f<String> buildBind(const String& statementName, const Vector<PgParam>& params) {
+    PgWriter body = PgWriter();
+    body.cstring(""); // Unnamed portal
+    body.cstring(statementName);
+    body.u16(0u); // All parameters are in the text format
+    body.u16(cast<unsigned int>(params.getSize()));
+    for unsigned long i = 0l; i < params.getSize(); i++ {
+        PgParam param = params.get(i);
+        if param.kind == PgParamKind::NULL {
+            body.i32(-1l);
+        } else {
+            const String text = param.toText();
+            body.i32(cast<long>(text.getLength()));
+            body.bytes(text);
+        }
+    }
+    body.u16(0u); // All results are in the text format
+    return pgFrame(MSG_BIND, body.data);
+}
+
+/**
+ * Builds the messages Describe (of the unnamed portal), Execute and Sync, which follow Bind
+ */
+f<String> buildDescribeExecuteSync() {
+    PgWriter describe = PgWriter();
+    describe.u8(0x50u); // 'P'ortal
+    describe.cstring("");
+    PgWriter execute = PgWriter();
+    execute.cstring("");
+    execute.u32(0l); // No row limit
+    String messages = pgFrame(MSG_DESCRIBE, describe.data);
+    pgAppendBytes(messages, pgFrame(MSG_EXECUTE, execute.data));
+    pgAppendBytes(messages, pgFrame(MSG_SYNC, String()));
+    return messages;
+}
+
+/**
+ * Runs a statement with parameters for its `$1`, `$2`, ... placeholders. The server binds the parameters; they never become
+ * part of the SQL text, so there is nothing to escape, and the call needs a single round trip. The statement must be a
+ * single one (use `query` or `queryAll` for scripts). Parameters need a type, if the server cannot infer one from the
+ * statement, e.g. `SELECT $1::text`.
+ *
+ * @param sql Statement with `$n` placeholders
+ * @param params One parameter per placeholder
+ * @return Result of the statement
+ */
+public f<Result<PgResult>> PgConnection.query(const String& sql, const Vector<PgParam>& params) {
+    if params.getSize() > 65535l { return this.fail<PgResult>(PG_PARAMETER_MISMATCH, "A statement takes at most 65535 parameters", MSG_PARAMS); }
+    PgWriter parse = PgWriter();
+    parse.cstring(""); // Unnamed statement
+    parse.cstring(sql);
+    parse.u16(cast<unsigned int>(params.getSize()));
+    for unsigned long i = 0l; i < params.getSize(); i++ {
+        PgParam param = params.get(i);
+        parse.u32(cast<unsigned long>(param.typeOid()));
+    }
+    String messages = pgFrame(MSG_PARSE, parse.data);
+    pgAppendBytes(messages, buildBind(String(), params));
+    pgAppendBytes(messages, buildDescribeExecuteSync());
+    const Result<bool> started = this.startCommand(messages);
+    if started.isErr() { return err<PgResult>(started.getErr()); }
+    Result<Vector<PgResult>> resultsResult = this.readResults();
+    if resultsResult.isErr() { return err<PgResult>(resultsResult.getErr()); }
+    Vector<PgResult> results = resultsResult.unwrap();
+    if results.isEmpty() { return ok(PgResult{}); }
+    return ok(results.get(0l));
+}
+
+public f<Result<PgResult>> PgConnection.query(string sql, const Vector<PgParam>& params) {
+    return this.query(String(sql), params);
+}
+
+/**
+ * Prepares a statement on the server. Execute it with `executeStatement` as often as needed and free it with
+ * `closeStatement`. The server infers the types of the parameters from the statement.
+ *
+ * @param sql Statement with `$n` placeholders
+ * @return The prepared statement
+ */
+public f<Result<PgStatement>> PgConnection.prepare(const String& sql) {
+    this.statementCounter++;
+    String name = String("spice_stmt_");
+    name += pgFormatUnsigned(this.statementCounter);
+    PgWriter parse = PgWriter();
+    parse.cstring(name);
+    parse.cstring(sql);
+    parse.u16(0u); // Types are inferred
+    PgWriter describe = PgWriter();
+    describe.u8(0x53u); // 'S'tatement
+    describe.cstring(name);
+    String messages = pgFrame(MSG_PARSE, parse.data);
+    pgAppendBytes(messages, pgFrame(MSG_DESCRIBE, describe.data));
+    pgAppendBytes(messages, pgFrame(MSG_SYNC, String()));
+    const Result<bool> started = this.startCommand(messages);
+    if started.isErr() { return err<PgStatement>(started.getErr()); }
+
+    PgStatement statement = PgStatement{};
+    statement.name = name;
+    statement.sql = sql;
+    bool failed = false;
+    while true {
+        Result<String> messageResult = this.readMessage();
+        if messageResult.isErr() { return err<PgStatement>(messageResult.getErr()); }
+        const String body = messageResult.unwrap();
+        const unsigned int msgType = this.messageType;
+        if msgType == MSG_READY_FOR_QUERY {
+            this.transactionStatus = body.isEmpty() ? 0x49u : pgByteAt(body, 0l);
+            if failed { return err<PgStatement>(this.lastError.code, MSG_SERVER_ERROR); }
+            return ok(statement);
+        } else if msgType == MSG_ERROR_RESPONSE {
+            if !failed {
+                readErrorFields(body, this.lastError);
+                failed = true;
+            }
+        } else if msgType == MSG_PARAMETER_DESCRIPTION {
+            PgReader reader = PgReader(body);
+            const unsigned long count = cast<unsigned long>(reader.u16());
+            for unsigned long i = 0l; i < count && !reader.failed; i++ {
+                statement.paramTypes.pushBack(cast<unsigned int>(reader.u32()));
+            }
+        } else if msgType == MSG_ROW_DESCRIPTION {
+            statement.columns = readRowDescription(body);
+        }
+    }
+    return ok(statement);
+}
+
+public f<Result<PgStatement>> PgConnection.prepare(string sql) {
+    return this.prepare(String(sql));
+}
+
+/**
+ * Executes a prepared statement with the given parameters
+ *
+ * @param statement Statement from `prepare`
+ * @param params One parameter per placeholder
+ * @return Result of the statement
+ */
+public f<Result<PgResult>> PgConnection.executeStatement(const PgStatement& statement, const Vector<PgParam>& params) {
+    if params.getSize() != statement.paramTypes.getSize() {
+        return this.fail<PgResult>(PG_PARAMETER_MISMATCH, "The number of parameters does not match the placeholders", MSG_PARAMS);
+    }
+    String messages = buildBind(statement.name, params);
+    pgAppendBytes(messages, buildDescribeExecuteSync());
+    const Result<bool> started = this.startCommand(messages);
+    if started.isErr() { return err<PgResult>(started.getErr()); }
+    Result<Vector<PgResult>> resultsResult = this.readResults();
+    if resultsResult.isErr() { return err<PgResult>(resultsResult.getErr()); }
+    Vector<PgResult> results = resultsResult.unwrap();
+    if results.isEmpty() { return ok(PgResult{}); }
+    return ok(results.get(0l));
+}
+
+/**
+ * Frees a prepared statement on the server
+ */
+public f<Result<bool>> PgConnection.closeStatement(const PgStatement& statement) {
+    PgWriter close = PgWriter();
+    close.u8(0x53u); // 'S'tatement
+    close.cstring(statement.name);
+    String messages = pgFrame(MSG_CLOSE, close.data);
+    pgAppendBytes(messages, pgFrame(MSG_SYNC, String()));
+    const Result<bool> started = this.startCommand(messages);
+    if started.isErr() { return started; }
+    Result<Vector<PgResult>> resultsResult = this.readResults();
+    if resultsResult.isErr() { return err<bool>(resultsResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Checks if the server is still there
+ */
+public f<Result<bool>> PgConnection.ping() {
+    // An empty query costs the server nothing
+    Result<PgResult> pinged = this.query("");
+    if pinged.isErr() { return err<bool>(pinged.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Resets the session state (open transaction, variables, temporary tables, prepared statements, listeners), without
+ * logging in again. The init commands of the options run again afterwards.
+ */
+public f<Result<bool>> PgConnection.resetSession() {
+    Result<Vector<PgResult>> discarded = this.queryAll("DISCARD ALL");
+    if discarded.isErr() { return err<bool>(discarded.getErr()); }
+    for unsigned long i = 0l; i < this.options.initCommands.getSize(); i++ {
+        const String command = this.options.initCommands.get(i);
+        Result<PgResult> initResult = this.query(command);
+        if initResult.isErr() { return err<bool>(initResult.getErr()); }
+    }
+    return ok(true);
+}
+
+/**
+ * Starts a transaction
+ */
+public f<Result<bool>> PgConnection.begin() {
+    Result<PgResult> discardedResult = this.query("BEGIN");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Commits the open transaction. If it failed, the server rolls it back instead and `commit` still succeeds, like the COMMIT
+ * statement does; check `isTransactionFailed` before to find out.
+ */
+public f<Result<bool>> PgConnection.commit() {
+    Result<PgResult> discardedResult = this.query("COMMIT");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Rolls the open transaction back
+ */
+public f<Result<bool>> PgConnection.rollback() {
+    Result<PgResult> discardedResult = this.query("ROLLBACK");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+// ===== Connection pool =====
+
+/**
+ * A thread-safe pool of connections with the same options. `acquire` hands out an idle connection (or opens a new one,
+ * up to `maxConnections`, or waits until one is released), `release` takes it back. Connections, that broke or still
+ * have a transaction open, are closed on release instead of being reused, and idle connections are pinged before they
+ * are handed out again after `pingAfterIdleMillis`.
+ * The pool must not be copied, share it by reference or pointer.
+ */
+public type PgPool struct {
+    public PgOptions options
+    public unsigned long maxConnections
+    public long pingAfterIdleMillis
+    Vector<PgConnection> idle
+    unsigned long openCount
+    bool closed
+    Mutex mutex
+    ConditionVariable available
+}
+
+/**
+ * Creates a pool. No connection is opened before the first `acquire`.
+ *
+ * @param options Options of every connection, including their init commands
+ * @param maxConnections Maximum number of open connections
+ */
+public p PgPool.ctor(const PgOptions& options, unsigned long maxConnections = 10l) {
+    this.options = options;
+    this.maxConnections = maxConnections > 0l ? maxConnections : 1l;
+    this.pingAfterIdleMillis = 30000l;
+    this.idle = Vector<PgConnection>();
+    this.openCount = 0l;
+    this.closed = false;
+}
+
+/**
+ * Takes a connection from the pool, opening a new one if none is idle and the limit is not reached, or waiting for one
+ * to be released otherwise. Hand it back with `release`.
+ *
+ * @param target Connection to fill in; on failure, its lastError tells why no connection could be opened
+ * @return true, or an error
+ */
+public f<Result<bool>> PgPool.acquire(PgConnection& target) {
+    this.mutex.acquire();
+    while true {
+        if this.closed {
+            this.mutex.release();
+            return target.fail<bool>(PG_UNABLE_TO_CONNECT, "The pool is closed", MSG_CONNECT);
+        }
+        if !this.idle.isEmpty() {
+            PgConnection candidate = this.idle.popBack();
+            this.mutex.release();
+            const bool stale = getCurrentMillis() - candidate.lastUsedMillis >= this.pingAfterIdleMillis;
+            if !stale || candidate.ping().isOk() {
+                target = candidate;
+                target.lastError.clear();
+                return ok(true);
+            }
+            // The server closed the connection meanwhile (e.g. idle_session_timeout), try the next one
+            candidate.close();
+            this.mutex.acquire();
+            this.openCount--;
+            continue;
+        }
+        if this.openCount < this.maxConnections {
+            this.openCount++;
+            this.mutex.release();
+            Result<bool> connected = target.connect(this.options);
+            if connected.isErr() {
+                this.mutex.acquire();
+                this.openCount--;
+                this.available.notifyOne();
+                this.mutex.release();
+            }
+            return connected;
+        }
+        this.available.wait(this.mutex);
+    }
+    return ok(false);
+}
+
+/**
+ * Hands a connection back to the pool. The given connection object is detached from it afterwards and must not be used
+ * any more (until the next `acquire`).
+ */
+public p PgPool.release(PgConnection& connection) {
+    // A broken connection or one with an open transaction would surprise the next user
+    bool reusable = connection.isConnected() && !connection.isInTransaction();
+    this.mutex.acquire();
+    if this.closed { reusable = false; }
+    this.mutex.release();
+    if !reusable {
+        connection.close();
+        connection.detach();
+        this.mutex.acquire();
+        if this.openCount > 0l { this.openCount--; }
+        this.available.notifyOne();
+        this.mutex.release();
+        return;
+    }
+    this.mutex.acquire();
+    this.idle.pushBack(connection);
+    this.available.notifyOne();
+    this.mutex.release();
+    connection.detach();
+}
+
+/**
+ * Number of open connections, idle and in use
+ */
+public f<unsigned long> PgPool.getOpenCount() {
+    this.mutex.acquire();
+    const unsigned long count = this.openCount;
+    this.mutex.release();
+    return count;
+}
+
+/**
+ * Number of idle connections
+ */
+public f<unsigned long> PgPool.getIdleCount() {
+    this.mutex.acquire();
+    const unsigned long count = this.idle.getSize();
+    this.mutex.release();
+    return count;
+}
+
+/**
+ * Closes all idle connections. Connections in use are closed when they are released. `acquire` fails afterwards.
+ */
+public p PgPool.close() {
+    this.mutex.acquire();
+    this.closed = true;
+    while !this.idle.isEmpty() {
+        PgConnection connection = this.idle.popBack();
+        connection.close();
+        this.openCount--;
+    }
+    this.available.notifyAll();
+    this.mutex.release();
+}
+
+// ===== Connection URLs =====
+
+/**
+ * Decodes the %XX escapes of a part of a URL
+ */
+f<String> percentDecode(const String& text) {
+    String decoded = String();
+    unsigned long i = 0l;
+    while i < text.getLength() {
+        const char c = text[i];
+        if c == '%' && i + 2l < text.getLength() + 0l && pgHexDigitValue(text[i + 1l]) >= 0 && pgHexDigitValue(text[i + 2l]) >= 0 {
+            pgAppendByte(decoded, cast<unsigned int>(pgHexDigitValue(text[i + 1l]) * 16 + pgHexDigitValue(text[i + 2l])));
+            i += 3l;
+        } else {
+            decoded.append(c);
+            i++;
+        }
+    }
+    return decoded;
+}
+
+/**
+ * Lower case of an ASCII text, with '-' turned into '_'
+ */
+f<String> normalizeKey(const String& text) {
+    String normalized = String();
+    for unsigned long i = 0l; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c >= 'A' && c <= 'Z' {
+            normalized.append(cast<char>(cast<int>(c) + 32));
+        } else {
+            normalized.append(c == '-' ? '_' : c);
+        }
+    }
+    return normalized;
+}
+
+/**
+ * Parses an unsigned decimal number, or returns -1 if the text is none
+ */
+f<long> parseNumber(const String& text) {
+    if text.isEmpty() || text.getLength() > 18l { return -1l; }
+    long value = 0l;
+    for unsigned long i = 0l; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c < '0' || c > '9' { return -1l; }
+        value = value * 10l + cast<long>(cast<int>(c) - cast<int>('0'));
+    }
+    return value;
+}
+
+/**
+ * Applies an option of the query part of a connection URL
+ */
+f<bool> applyUrlOption(PgOptions& options, const String& rawKey, const String& value) {
+    const String key = normalizeKey(rawKey);
+    if key == "sslmode" || key == "ssl_mode" {
+        const String mode = normalizeKey(value);
+        if mode == "disable" { options.sslMode = PgSslMode::DISABLE; return true; }
+        if mode == "allow" || mode == "prefer" { options.sslMode = PgSslMode::PREFER; return true; }
+        if mode == "require" { options.sslMode = PgSslMode::REQUIRE; return true; }
+        if mode == "verify_ca" { options.sslMode = PgSslMode::VERIFY_CA; return true; }
+        if mode == "verify_full" { options.sslMode = PgSslMode::VERIFY_FULL; return true; }
+        return false;
+    }
+    if key == "sslrootcert" || key == "ssl_ca" || key == "sslca" { options.sslCaFile = value; return true; }
+    if key == "application_name" || key == "applicationname" { options.applicationName = value; return true; }
+    if key == "timeout" || key == "timeoutmillis" {
+        const long millis = parseNumber(value);
+        if millis < 0l { return false; }
+        options.timeoutMillis = cast<unsigned long>(millis);
+        return true;
+    }
+    if key == "connect_timeout" {
+        // Seconds in libpq; here the limit for reads and writes as well
+        const long seconds = parseNumber(value);
+        if seconds < 0l { return false; }
+        options.timeoutMillis = cast<unsigned long>(seconds) * 1000l;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Parses a connection URL of the form
+ * `postgres://user:password@host:port/database?sslmode=require&application_name=app` into options.
+ * User, password and database may contain %XX escapes. Supported options (case-insensitive): sslmode (disable, allow,
+ * prefer, require, verify-ca, verify-full), sslrootcert, application_name, connect_timeout (seconds) and timeout
+ * (milliseconds).
+ *
+ * @param url Connection URL, with the scheme postgres:// or postgresql://
+ * @return Options, or an error if the URL is malformed or has an unknown option
+ */
+public f<Result<PgOptions>> parsePgUrl(const String& url) {
+    unsigned long start = 0l;
+    if url.startsWith("postgres://") {
+        start = 11l;
+    } else if url.startsWith("postgresql://") {
+        start = 13l;
+    } else {
+        return err<PgOptions>("The URL does not start with postgres://");
+    }
+    PgOptions options = PgOptions();
+    const String rest = url.getSubstring(start);
+    // Split off the query and the path
+    String query = String();
+    String location = rest;
+    const long queryStart = rest.find('?');
+    if queryStart >= 0l {
+        query = rest.getSubstring(cast<unsigned long>(queryStart) + 1l);
+        location = rest.getSubstring(0l, queryStart);
+    }
+    String authority = location;
+    const long pathStart = location.find('/');
+    if pathStart >= 0l {
+        options.database = percentDecode(location.getSubstring(cast<unsigned long>(pathStart) + 1l));
+        authority = location.getSubstring(0l, pathStart);
+    }
+    // User info
+    String hostPort = authority;
+    const long at = authority.rfind('@');
+    if at >= 0l {
+        const String userInfo = authority.getSubstring(0l, at);
+        hostPort = authority.getSubstring(cast<unsigned long>(at) + 1l);
+        const long colon = userInfo.find(':');
+        if colon >= 0l {
+            options.user = percentDecode(userInfo.getSubstring(0l, colon));
+            options.password = percentDecode(userInfo.getSubstring(cast<unsigned long>(colon) + 1l));
+        } else {
+            options.user = percentDecode(userInfo);
+        }
+    }
+    // Host and port, IPv6 addresses in brackets
+    String portText = String();
+    if hostPort.startsWith("[") {
+        const long close = hostPort.find(']');
+        if close < 0l { return err<PgOptions>("The URL has an unterminated IPv6 address"); }
+        options.host = hostPort.getSubstring(1l, close - 1l);
+        if cast<unsigned long>(close) + 1l < hostPort.getLength() {
+            if hostPort[cast<unsigned long>(close) + 1l] != ':' { return err<PgOptions>("The URL has a malformed host"); }
+            portText = hostPort.getSubstring(cast<unsigned long>(close) + 2l);
+        }
+    } else {
+        const long colon = hostPort.rfind(':');
+        if colon >= 0l {
+            options.host = hostPort.getSubstring(0l, colon);
+            portText = hostPort.getSubstring(cast<unsigned long>(colon) + 1l);
+        } else {
+            options.host = hostPort;
+        }
+    }
+    if options.host.isEmpty() { options.host = String("127.0.0.1"); }
+    if !portText.isEmpty() {
+        const long port = parseNumber(portText);
+        if port <= 0l || port > 65535l { return err<PgOptions>("The URL has an invalid port"); }
+        options.port = cast<unsigned short>(port);
+    }
+    // Options
+    unsigned long position = 0l;
+    while position < query.getLength() {
+        long end = query.find('&', position);
+        if end < 0l { end = cast<long>(query.getLength()); }
+        const String pair = query.getSubstring(position, end - cast<long>(position));
+        if !pair.isEmpty() {
+            const long equals = pair.find('=');
+            const String key = equals >= 0l ? pair.getSubstring(0l, equals) : pair;
+            const String value = equals >= 0l ? percentDecode(pair.getSubstring(cast<unsigned long>(equals) + 1l)) : String();
+            if !applyUrlOption(options, key, value) { return err<PgOptions>("The URL has an unknown option or an invalid option value"); }
+        }
+        position = cast<unsigned long>(end) + 1l;
+    }
+    return ok(options);
+}
+
+public f<Result<PgOptions>> parsePgUrl(string url) {
+    return parsePgUrl(String(url));
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testPgParamTexts() {
+    assert PgParam(42).toText() == "42";
+    assert PgParam(-9223372036854775807l - 1l).toText() == "-9223372036854775808";
+    assert pgUnsigned(18446744073709551615ul).toText() == "18446744073709551615";
+    assert PgParam(true).toText() == "t";
+    assert PgParam(false).toText() == "f";
+    assert PgParam(0.1).toText() == "0.1";
+    assert PgParam(-2.5).toText() == "-2.5";
+    assert PgParam("it's").toText() == "it's";
+    String binary = String();
+    pgAppendByte(binary, 0u);
+    pgAppendByte(binary, 0xFFu);
+    pgAppendByte(binary, 0x27u);
+    assert pgBlob(binary).toText() == "\\x00ff27";
+    assert PgParam(7).typeOid() == PG_TYPE_INT8;
+    assert PgParam("x").typeOid() == 0u;
+    assert pgNull().typeOid() == 0u;
+    assert pgNull().kind == PgParamKind::NULL;
+    return true;
+}
+
+#[test]
+f<bool> testPgQuoting() {
+    assert pgQuote(String("it's")) == "'it''s'";
+    assert pgQuote(String("a\\b")) == "'a\\b'";
+    assert pgQuoteName(String("we\"ird")) == "\"we\"\"ird\"";
+    const String bytes = pgDecodeBytea(String("\\x00ff27"));
+    assert bytes.getLength() == 3l;
+    assert pgByteAt(bytes, 0l) == 0u && pgByteAt(bytes, 1l) == 0xFFu && pgByteAt(bytes, 2l) == 0x27u;
+    assert pgDecodeBytea(String("plain")) == "plain";
+    return true;
+}
+
+#[test]
+f<bool> testPgSqlStates() {
+    assert getPgErrorName(String("23505")) == "unique_violation";
+    assert getPgErrorName(String("42P01")) == "undefined_table";
+    assert getPgErrorName(String("99999")) == "";
+    assert pgSqlStateCode(String("23505")) != pgSqlStateCode(String("23503"));
+    assert pgSqlStateCode(String("00000")) == 0;
+    PgError error = PgError{};
+    error.clear();
+    assert !error.isSet();
+    error.sqlState = String("23505");
+    error.code = pgSqlStateCode(error.sqlState);
+    assert error.isSet();
+    assert error.getName() == "unique_violation";
+    return true;
+}
+
+#[test]
+f<bool> testPgMessageFraming() {
+    PgWriter body = PgWriter();
+    body.cstring("abc");
+    body.u16(513u);
+    body.u32(0xDEADBEEFl);
+    body.i32(-2l);
+    body.u8(7u);
+    const String message = pgFrame(MSG_QUERY, body.data);
+    assert pgByteAt(message, 0l) == MSG_QUERY;
+    PgReader header = PgReader(message.getSubstring(1l));
+    assert header.u32() == body.data.getLength() + 4l;
+    PgReader reader = PgReader(body.data);
+    assert reader.cstring() == "abc";
+    assert reader.u16() == 513u;
+    assert reader.u32() == 0xDEADBEEFl;
+    assert reader.i32() == -2l;
+    assert reader.u8() == 7u;
+    assert reader.atEnd();
+    assert !reader.failed;
+    // Reading past the end fails
+    const unsigned int _past = reader.u16();
+    assert reader.failed;
+    return true;
+}
+
+#[test]
+f<bool> testPgReadsRowsAndColumns() {
+    // RowDescription with two columns: "id" int4 and "name" text
+    PgWriter description = PgWriter();
+    description.u16(2u);
+    description.cstring("id");
+    description.u32(16384l); description.u16(1u); description.u32(23l); description.u16(4u); description.i32(-1l); description.u16(0u);
+    description.cstring("name");
+    description.u32(0l); description.u16(0u); description.u32(25l); description.u16(0xFFFFu); description.i32(-1l); description.u16(0u);
+    const Vector<PgColumn> columns = readRowDescription(description.data);
+    assert columns.getSize() == 2l;
+    assert columns.get(0l).name == "id";
+    assert columns.get(0l).typeOid == PG_TYPE_INT4;
+    assert columns.get(0l).typeSize == 4;
+    assert columns.get(1l).typeSize == -1;
+    assert columns.get(1l).typeModifier == -1l;
+
+    // DataRow: 42 and NULL
+    PgWriter row = PgWriter();
+    row.u16(2u);
+    row.i32(2l); row.bytes(String("42"));
+    row.i32(-1l);
+    const Vector<PgValue> values = readDataRow(row.data);
+    assert values.getSize() == 2l;
+    assert !values.get(0l).isNull;
+    assert values.get(0l).text == "42";
+    assert values.get(1l).isNull;
+
+    assert affectedRowsOfTag(String("INSERT 0 5")) == 5l;
+    assert affectedRowsOfTag(String("UPDATE 3")) == 3l;
+    assert affectedRowsOfTag(String("SELECT 12")) == 12l;
+    assert affectedRowsOfTag(String("CREATE TABLE")) == 0l;
+    assert affectedRowsOfTag(String("")) == 0l;
+    return true;
+}
+
+#[test]
+f<bool> testPgErrorFields() {
+    PgWriter body = PgWriter();
+    body.u8(0x53u); body.cstring("FEHLER");
+    body.u8(0x56u); body.cstring("ERROR");
+    body.u8(0x43u); body.cstring("23505");
+    body.u8(0x4Du); body.cstring("duplicate key value violates unique constraint \"products_name_key\"");
+    body.u8(0x44u); body.cstring("Key (name)=(x) already exists.");
+    body.u8(0x74u); body.cstring("products");
+    body.u8(0x6Eu); body.cstring("products_name_key");
+    body.u8(0x50u); body.cstring("17");
+    body.u8(0u);
+    PgError error = PgError{};
+    readErrorFields(body.data, error);
+    assert error.sqlState == "23505";
+    assert error.severity == "ERROR";
+    assert error.constraint == "products_name_key";
+    assert error.table == "products";
+    assert error.detail == "Key (name)=(x) already exists.";
+    assert error.position == 17l;
+    assert error.code == pgSqlStateCode(String("23505"));
+    assert error.getName() == "unique_violation";
+    return true;
+}
+
+#[test]
+f<bool> testPgParseUrl() {
+    Result<PgOptions> simple = parsePgUrl("postgres://rack:s%40cret@db:6543/rack?sslmode=require&application_name=spice%20rack&connect_timeout=10");
+    assert simple.isOk();
+    const PgOptions& options = simple.unwrap();
+    assert options.host == "db";
+    assert options.port == 6543s;
+    assert options.user == "rack";
+    assert options.password == "s@cret";
+    assert options.database == "rack";
+    assert options.sslMode == PgSslMode::REQUIRE;
+    assert options.applicationName == "spice rack";
+    assert options.timeoutMillis == 10000l;
+
+    Result<PgOptions> defaults = parsePgUrl("postgresql://localhost");
+    assert defaults.isOk();
+    assert defaults.unwrap().port == 5432s;
+    assert defaults.unwrap().sslMode == PgSslMode::PREFER;
+    assert defaults.unwrap().database == "";
+
+    Result<PgOptions> ipv6 = parsePgUrl("postgres://u@[::1]:5433/db?sslmode=verify-full");
+    assert ipv6.isOk();
+    assert ipv6.unwrap().host == "::1";
+    assert ipv6.unwrap().port == 5433s;
+    assert ipv6.unwrap().sslMode == PgSslMode::VERIFY_FULL;
+
+    assert parsePgUrl("mysql://x").isErr();
+    assert parsePgUrl("postgres://h:0/db").isErr();
+    assert parsePgUrl("postgres://h/db?bogus=1").isErr();
+    assert parsePgUrl("postgres://h/db?sslmode=maybe").isErr();
+    return true;
+}
+
+f<PgColumn> testColumn(string name, unsigned int typeOid) {
+    PgColumn column = PgColumn{};
+    column.name = String(name);
+    column.typeOid = typeOid;
+    return column;
+}
+
+f<PgValue> testValue(string text) {
+    PgValue value = PgValue{};
+    value.text = String(text);
+    return value;
+}
+
+#[test]
+f<bool> testPgResultAccessAndJson() {
+    PgResult rs = PgResult{};
+    rs.hasResultSet = true;
+    rs.columns.pushBack(testColumn("id", PG_TYPE_INT4));
+    rs.columns.pushBack(testColumn("big", PG_TYPE_INT8));
+    rs.columns.pushBack(testColumn("name", PG_TYPE_TEXT));
+    rs.columns.pushBack(testColumn("price", PG_TYPE_NUMERIC));
+    rs.columns.pushBack(testColumn("ok", PG_TYPE_BOOL));
+    rs.columns.pushBack(testColumn("doc", PG_TYPE_JSONB));
+    rs.columns.pushBack(testColumn("nothing", PG_TYPE_TEXT));
+    rs.columns.pushBack(testColumn("ratio", PG_TYPE_FLOAT8));
+    Vector<PgValue> row = Vector<PgValue>();
+    row.pushBack(testValue("7"));
+    row.pushBack(testValue("9007199254740993"));
+    row.pushBack(testValue("Chili \"hot\"\n"));
+    row.pushBack(testValue("4.99"));
+    row.pushBack(testValue("t"));
+    row.pushBack(testValue("{\"a\": [1, 2]}"));
+    PgValue nothing = PgValue{};
+    nothing.isNull = true;
+    row.pushBack(nothing);
+    row.pushBack(testValue("NaN"));
+    rs.rows.pushBack(row);
+
+    assert rs.getRowCount() == 1l;
+    assert rs.getColumnCount() == 8l;
+    assert rs.getColumnIndex("price") == 3l;
+    assert rs.getColumnIndex("missing") == -1l;
+    assert rs.getLong(0l, "id") == 7l;
+    assert rs.getString(0l, 2l) == "Chili \"hot\"\n";
+    assert rs.getDouble(0l, "price") == 4.99;
+    assert rs.getBool(0l, "ok");
+    assert rs.isNull(0l, "nothing");
+    assert rs.toJson() == "[{\"id\":7,\"big\":\"9007199254740993\",\"name\":\"Chili \\\"hot\\\"\\n\",\"price\":4.99,\"ok\":true," +
+                              "\"doc\":{\"a\": [1, 2]},\"nothing\":null,\"ratio\":\"NaN\"}]";
+    return true;
+}
+
+#[test]
+f<bool> testPgValueConversions() {
+    PgValue number = testValue("-12");
+    assert number.getLong() == -12l;
+    assert number.getDouble() == -12.0;
+    assert testValue("18446744073709551615").getUnsignedLong() == 18446744073709551615ul;
+    assert testValue("-1").getUnsignedLong() == 0l;
+    assert testValue("abc").getLong() == 0l;
+    assert testValue("t").getBool();
+    assert testValue("TRUE").getBool();
+    assert !testValue("f").getBool();
+    assert !testValue("").getBool();
+    PgValue nothing = PgValue{};
+    nothing.isNull = true;
+    assert nothing.getLong() == 0l;
+    assert !nothing.getBool();
+    assert nothing.getBytes().isEmpty();
+    assert testValue("\\x4142").getBytes() == "AB";
+    return true;
+}

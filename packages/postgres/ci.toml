@@ -1,0 +1,4 @@
+# postgres-test.spice imports the entry file, so its tests run those of the whole package. Its integration tests need the
+# PostgreSQL server of the `postgres` setup step
+setup = ["postgres"]
+tests = ["postgres-test.spice"]

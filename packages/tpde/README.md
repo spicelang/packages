@@ -99,7 +99,7 @@ module during compilation. Copies of a compiler create their own TPDE compiler f
 `compileAndMap` compiles a module and maps its code into the memory of the current process, instead of writing an object.
 The `Mapper` that it fills holds the mapped code; `lookupGlobal` returns the address of a function or global variable of
 the module (or `nil`). Calls to external symbols of the module are resolved within the running process, or by a resolver
-function `f<byte*>(string)` if you pass one; it gets the symbol name and returns its address or `nil`.
+function `f<byte*>(string)` if you pass one; it gets the symbol name and returns its address or `nil`. The resolver has to be a plain function, not a lambda with captures, since C calls it.
 
 ```spice
 tpde::Mapper mapper;

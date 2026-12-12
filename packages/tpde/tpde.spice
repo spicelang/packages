@@ -22,12 +22,14 @@ type LLVMValueRef alias VoidPtr;
 
 // ===== External functions =====
 // TPDE C API wrapper (see tpde-wrapper.cpp)
+// The resolver is passed as 'byte*' via 'cast<byte*>(function)', not as a Spice function type: a function-typed parameter is a fat
+// pointer, which reaches a C function as three arguments and shifts all that follow
 ext f<LLVMBool> TPDEIsAvailable();
 ext f<TPDECompilerRef> TPDECreateCompiler(string /*Triple*/);
 ext p TPDEDisposeCompiler(TPDECompilerRef /*Compiler*/);
 ext f<LLVMBool> TPDECompileToObjectFile(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, string /*Filename*/, string* /*ErrorMessage*/);
 ext f<LLVMBool> TPDECompileToMemoryBuffer(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, LLVMMemoryBufferRef* /*OutMemBuf*/, string* /*ErrorMessage*/);
-ext f<LLVMBool> TPDECompileAndMap(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, f<byte*>(string) /*Resolver*/, TPDEMapperRef* /*OutMapper*/, string* /*ErrorMessage*/);
+ext f<LLVMBool> TPDECompileAndMap(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, byte* /*Resolver*/, TPDEMapperRef* /*OutMapper*/, string* /*ErrorMessage*/);
 ext f<LLVMBool> TPDECompileAndMapDefault(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, TPDEMapperRef* /*OutMapper*/, string* /*ErrorMessage*/);
 ext f<TPDEMapperRef> TPDECloneMapper(TPDEMapperRef /*Mapper*/);
 ext p TPDEDisposeMapper(TPDEMapperRef /*Mapper*/);
@@ -324,7 +326,10 @@ public f<bool> Compiler.compileAndMap(llvm::Module& module, f<byte*>(string) res
     mapper.dispose();
     string outMessage = nil<string>;
     TPDEMapperRef outMapper = nil<TPDEMapperRef>;
-    const bool errorOccurred = TPDECompileAndMap(this.self, module.getRef(), resolver, &outMapper, &outMessage) != 0;
+    bool errorOccurred = false;
+    unsafe {
+        errorOccurred = TPDECompileAndMap(this.self, module.getRef(), cast<byte*>(resolver), &outMapper, &outMessage) != 0;
+    }
     if outMessage != nil<string> {
         errorMessage = String(outMessage);
         LLVMDisposeMessage(outMessage);

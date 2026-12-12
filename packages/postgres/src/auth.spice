@@ -1,0 +1,317 @@
+#![core.compiler.warnings.ignore]
+
+// Std imports
+import "std/bindings/openssl/openssl"; // Links libssl and libcrypto, which provide HMAC, PBKDF2 and random bytes
+import "std/crypto/md5";
+import "std/crypto/sha256";
+
+// Own imports
+import "protocol";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Authentication methods of PostgreSQL:
+//  - SCRAM-SHA-256 (RFC 5802 and 7677): the default of PostgreSQL 14 and later, the password never crosses the wire
+//  - md5: challenge/response with a salt of the server (the default before PostgreSQL 14)
+//  - password: the password in clear text, which is only safe over TLS
+// https://www.postgresql.org/docs/current/sasl-authentication.html
+// ---------------------------------------------------------------------------------------------------------------------
+
+public const string SASL_SCRAM_SHA_256 = "SCRAM-SHA-256";
+
+// ===== OpenSSL =====
+type ExtMd alias byte*; // EVP_MD*
+
+ext f<ExtMd> EVP_sha256();
+ext f<int> PKCS5_PBKDF2_HMAC(byte* /*pass*/, int /*passlen*/, byte* /*salt*/, int /*saltlen*/, int /*iterations*/,
+                              ExtMd /*digest*/, int /*keylen*/, byte* /*out*/);
+ext f<byte*> HMAC(ExtMd /*digest*/, byte* /*key*/, int /*keylen*/, byte* /*data*/, unsigned long /*datalen*/,
+                  byte* /*out*/, unsigned int* /*outlen*/);
+ext f<int> RAND_bytes(byte* /*buf*/, int /*num*/);
+
+// ===== Digests =====
+
+/**
+ * Raw SHA-256 digest (32 bytes) of binary data
+ */
+public f<String> pgSha256(const String& data) {
+    Sha256 hasher = Sha256();
+    hasher.update(data);
+    byte[32] digest;
+    hasher.finalizeInto(digest);
+    return pgBytesToString(digest, 32l);
+}
+
+/**
+ * HMAC-SHA-256 (32 bytes) of binary data
+ */
+public f<String> pgHmacSha256(const String& key, const String& data) {
+    byte[32] digest;
+    unsigned int digestLength = 32u;
+    unsafe {
+        const byte* result = HMAC(EVP_sha256(), cast<byte*>(key.getRaw()), cast<int>(key.getLength()), cast<byte*>(data.getRaw()),
+                                  data.getLength(), cast<byte*>(&digest), &digestLength);
+    }
+    return pgBytesToString(digest, 32l);
+}
+
+/**
+ * PBKDF2 with HMAC-SHA-256, with a derived key of 32 bytes
+ */
+public f<String> pgPbkdf2Sha256(const String& password, const String& salt, int iterations) {
+    byte[32] key;
+    unsafe {
+        const int _ = PKCS5_PBKDF2_HMAC(cast<byte*>(password.getRaw()), cast<int>(password.getLength()), cast<byte*>(salt.getRaw()),
+                                        cast<int>(salt.getLength()), iterations, EVP_sha256(), 32, cast<byte*>(&key));
+    }
+    return pgBytesToString(key, 32l);
+}
+
+/**
+ * XOR of two binary strings of the same length
+ */
+public f<String> pgXor(const String& a, const String& b) {
+    String mixed = String();
+    for unsigned long i = 0l; i < a.getLength(); i++ {
+        const unsigned int other = i < b.getLength() ? pgByteAt(b, i) : 0u;
+        pgAppendByte(mixed, pgByteAt(a, i) ^ other);
+    }
+    return mixed;
+}
+
+/**
+ * Cryptographically secure random bytes
+ */
+public f<String> pgRandomBytes(unsigned long count) {
+    byte[64] buffer;
+    const unsigned long size = count < 64l ? count : 64l;
+    unsafe {
+        const int _ = RAND_bytes(cast<byte*>(&buffer), cast<int>(size));
+    }
+    return pgBytesToString(buffer, size);
+}
+
+// ===== Base64 =====
+
+const string BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Encodes binary data as Base64 (with padding)
+ */
+public f<String> pgBase64Encode(const String& data) {
+    String encoded = String();
+    unsigned long i = 0l;
+    while i < data.getLength() {
+        const unsigned long remaining = data.getLength() - i;
+        const unsigned int b0 = pgByteAt(data, i);
+        const unsigned int b1 = remaining > 1l ? pgByteAt(data, i + 1l) : 0u;
+        const unsigned int b2 = remaining > 2l ? pgByteAt(data, i + 2l) : 0u;
+        encoded.append(BASE64_ALPHABET[b0 >> 2]);
+        encoded.append(BASE64_ALPHABET[((b0 & 0x3u) << 4) | (b1 >> 4)]);
+        encoded.append(remaining > 1l ? BASE64_ALPHABET[((b1 & 0xFu) << 2) | (b2 >> 6)] : '=');
+        encoded.append(remaining > 2l ? BASE64_ALPHABET[b2 & 0x3Fu] : '=');
+        i += 3l;
+    }
+    return encoded;
+}
+
+f<int> base64Value(char c) {
+    if c >= 'A' && c <= 'Z' { return cast<int>(c) - cast<int>('A'); }
+    if c >= 'a' && c <= 'z' { return cast<int>(c) - cast<int>('a') + 26; }
+    if c >= '0' && c <= '9' { return cast<int>(c) - cast<int>('0') + 52; }
+    if c == '+' { return 62; }
+    if c == '/' { return 63; }
+    return -1;
+}
+
+/**
+ * Decodes Base64 text. Fails if it contains characters outside the alphabet.
+ */
+public f<Result<String>> pgBase64Decode(const String& text) {
+    String decoded = String();
+    unsigned int buffer = 0u;
+    int bits = 0;
+    for unsigned long i = 0l; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c == '=' { break; }
+        const int value = base64Value(c);
+        if value < 0 { return err<String>("The Base64 text contains an invalid character"); }
+        buffer = (buffer << 6) | cast<unsigned int>(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            pgAppendByte(decoded, (buffer >> cast<unsigned int>(bits)) & 0xFFu);
+        }
+    }
+    return ok(decoded);
+}
+
+// ===== md5 =====
+
+/**
+ * The response to an md5 password request: "md5" followed by the hex of MD5(hex(MD5(password + user)) + salt)
+ */
+public f<String> pgMd5Password(const String& user, const String& password, const String& salt) {
+    String inner = password;
+    pgAppendBytes(inner, user);
+    String outer = md5(inner);
+    pgAppendBytes(outer, salt);
+    String response = String("md5");
+    pgAppendBytes(response, md5(outer));
+    return response;
+}
+
+// ===== SCRAM-SHA-256 =====
+
+/**
+ * Generates the nonce of the client: 18 random bytes as Base64
+ */
+public f<String> pgScramNonce() {
+    return pgBase64Encode(pgRandomBytes(18l));
+}
+
+/**
+ * The first message of the client, without the GS2 header `n,,`. PostgreSQL ignores the user name here (it takes the one of
+ * the startup message), so clients send it empty.
+ */
+public f<String> pgScramClientFirstBare(const String& user, const String& nonce) {
+    String message = String("n=");
+    pgAppendBytes(message, user);
+    message.append(",r=");
+    pgAppendBytes(message, nonce);
+    return message;
+}
+
+/**
+ * Value of an attribute (`r=`, `s=`, `i=`, `v=`) of a SCRAM message, or an empty string if it is missing
+ */
+public f<String> pgScramAttribute(const String& message, char key) {
+    unsigned long position = 0l;
+    while position < message.getLength() {
+        long end = message.find(',', position);
+        if end < 0l { end = cast<long>(message.getLength()); }
+        const unsigned long length = cast<unsigned long>(end) - position;
+        if length >= 2l && message[position] == key && message[position + 1l] == '=' {
+            return message.getSubstring(position + 2l, cast<long>(length - 2l));
+        }
+        position = cast<unsigned long>(end) + 1l;
+    }
+    return String();
+}
+
+/**
+ * Calculates the final message of the client from the first message of the server, and the signature, that the server has
+ * to prove its knowledge of the password with in its last message.
+ *
+ * @param password Password of the user
+ * @param user User name, as in the first message
+ * @param clientNonce Nonce of the client
+ * @param serverFirst First message of the server (`r=<nonce>,s=<salt>,i=<iterations>`)
+ * @param serverSignature Receives the expected value of `v=` in the last message of the server
+ * @return Final message of the client, or an error if the message of the server is malformed
+ */
+public f<Result<String>> pgScramClientFinal(const String& password, const String& user, const String& clientNonce,
+                                            const String& serverFirst, String& serverSignature) {
+    const String nonce = pgScramAttribute(serverFirst, 'r');
+    const String saltText = pgScramAttribute(serverFirst, 's');
+    const String iterationsText = pgScramAttribute(serverFirst, 'i');
+    if !nonce.startsWith(clientNonce.getRaw()) || nonce.getLength() == clientNonce.getLength() {
+        return err<String>("The server nonce does not extend the client nonce");
+    }
+    Result<String> saltResult = pgBase64Decode(saltText);
+    if saltResult.isErr() || saltText.isEmpty() { return err<String>("The SCRAM salt of the server is malformed"); }
+    const String salt = saltResult.unwrap();
+    long iterations = 0l;
+    for unsigned long i = 0l; i < iterationsText.getLength() && i < 9l; i++ {
+        const char c = iterationsText[i];
+        if c < '0' || c > '9' { iterations = 0l; break; }
+        iterations = iterations * 10l + cast<long>(cast<int>(c) - cast<int>('0'));
+    }
+    if iterations < 1l { return err<String>("The SCRAM iteration count of the server is invalid"); }
+
+    String withoutProof = String("c=biws,r=");
+    pgAppendBytes(withoutProof, nonce);
+    String authMessage = pgScramClientFirstBare(user, clientNonce);
+    authMessage.append(',');
+    pgAppendBytes(authMessage, serverFirst);
+    authMessage.append(',');
+    pgAppendBytes(authMessage, withoutProof);
+
+    const String salted = pgPbkdf2Sha256(password, salt, cast<int>(iterations));
+    const String clientKey = pgHmacSha256(salted, String("Client Key"));
+    const String storedKey = pgSha256(clientKey);
+    const String clientSignature = pgHmacSha256(storedKey, authMessage);
+    const String proof = pgXor(clientKey, clientSignature);
+    const String serverKey = pgHmacSha256(salted, String("Server Key"));
+    serverSignature = pgBase64Encode(pgHmacSha256(serverKey, authMessage));
+
+    String finalMessage = withoutProof;
+    finalMessage.append(",p=");
+    pgAppendBytes(finalMessage, pgBase64Encode(proof));
+    return ok(finalMessage);
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testPgBase64() {
+    assert pgBase64Encode(String("")) == "";
+    assert pgBase64Encode(String("f")) == "Zg==";
+    assert pgBase64Encode(String("fo")) == "Zm8=";
+    assert pgBase64Encode(String("foo")) == "Zm9v";
+    assert pgBase64Encode(String("foobar")) == "Zm9vYmFy";
+    Result<String> decoded = pgBase64Decode(String("Zm9vYmE="));
+    assert decoded.isOk();
+    assert decoded.unwrap() == "fooba";
+    assert pgBase64Decode(String("Zm9v!")).isErr();
+    String binary = String();
+    for unsigned int i = 0u; i < 256u; i++ { pgAppendByte(binary, i); }
+    Result<String> roundTrip = pgBase64Decode(pgBase64Encode(binary));
+    assert roundTrip.isOk();
+    assert roundTrip.unwrap() == binary;
+    return true;
+}
+
+#[test]
+f<bool> testPgMd5Password() {
+    String salt = String();
+    pgAppendByte(salt, 1u);
+    pgAppendByte(salt, 2u);
+    pgAppendByte(salt, 3u);
+    pgAppendByte(salt, 0xFFu);
+    assert pgMd5Password(String("user"), String("secret"), salt) == "md5c090846b9d8dcb0c624a0e2bbe325002";
+    return true;
+}
+
+#[test]
+f<bool> testPgHmacSha256() {
+    // RFC 4231, test case 2
+    const String mac = pgHmacSha256(String("Jefe"), String("what do ya want for nothing?"));
+    assert mac.getLength() == 32l;
+    assert pgByteAt(mac, 0l) == 0x5Bu && pgByteAt(mac, 1l) == 0xDCu && pgByteAt(mac, 31l) == 0x43u;
+    return true;
+}
+
+#[test]
+f<bool> testPgScramRfc7677() {
+    // Example exchange of RFC 7677
+    String serverSignature = String();
+    const String serverFirst = String("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    Result<String> finalMessage = pgScramClientFinal(String("pencil"), String("user"), String("rOprNGfwEbeRWgbNEkqO"), serverFirst, serverSignature);
+    assert finalMessage.isOk();
+    assert finalMessage.unwrap() == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    assert serverSignature == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+    // A server nonce, that does not start with the client nonce, is rejected
+    Result<String> forged = pgScramClientFinal(String("pencil"), String("user"), String("other"), serverFirst, serverSignature);
+    assert forged.isErr();
+    return true;
+}
+
+#[test]
+f<bool> testPgScramAttribute() {
+    const String message = String("r=abc,s=c2FsdA==,i=4096");
+    assert pgScramAttribute(message, 'r') == "abc";
+    assert pgScramAttribute(message, 's') == "c2FsdA==";
+    assert pgScramAttribute(message, 'i') == "4096";
+    assert pgScramAttribute(message, 'v').isEmpty();
+    return true;
+}

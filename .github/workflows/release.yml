@@ -15,6 +15,7 @@ on:
           - llvm
           - manifest
           - mysql
+          - postgres
           - semver
           - sqlite
           - template

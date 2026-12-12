@@ -1,0 +1,296 @@
+#![core.compiler.warnings.ignore]
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Encoding and decoding of the messages of the PostgreSQL frontend/backend protocol (version 3): big-endian integers,
+// zero-terminated strings, and the framing of messages (a type byte, a length that includes itself, the body).
+// Message bodies are kept in a String, which is binary-safe as long as it is only appended to with an explicit length or
+// char by char. No I/O happens here, see postgres.spice for the connection.
+// https://www.postgresql.org/docs/current/protocol-message-formats.html
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== Protocol constants =====
+public const unsigned long PG_PROTOCOL_VERSION = 196608l;     // 3.0
+public const unsigned long PG_SSL_REQUEST_CODE = 80877103l;   // 1234.5679
+
+// ===== Message types sent by the frontend (the client) =====
+public const unsigned int MSG_BIND = 0x42u;            // 'B'
+public const unsigned int MSG_CLOSE = 0x43u;           // 'C'
+public const unsigned int MSG_DESCRIBE = 0x44u;        // 'D'
+public const unsigned int MSG_EXECUTE = 0x45u;         // 'E'
+public const unsigned int MSG_PARSE = 0x50u;           // 'P'
+public const unsigned int MSG_QUERY = 0x51u;           // 'Q'
+public const unsigned int MSG_SYNC = 0x53u;            // 'S'
+public const unsigned int MSG_TERMINATE = 0x58u;       // 'X'
+public const unsigned int MSG_PASSWORD = 0x70u;        // 'p' (password, SASL initial response and SASL response)
+public const unsigned int MSG_COPY_FAIL = 0x66u;       // 'f'
+
+// ===== Message types sent by the backend (the server) =====
+public const unsigned int MSG_AUTHENTICATION = 0x52u;       // 'R'
+public const unsigned int MSG_BACKEND_KEY_DATA = 0x4Bu;     // 'K'
+public const unsigned int MSG_PARAMETER_STATUS = 0x53u;     // 'S'
+public const unsigned int MSG_READY_FOR_QUERY = 0x5Au;      // 'Z'
+public const unsigned int MSG_ERROR_RESPONSE = 0x45u;       // 'E'
+public const unsigned int MSG_NOTICE_RESPONSE = 0x4Eu;      // 'N'
+public const unsigned int MSG_NOTIFICATION_RESPONSE = 0x41u; // 'A'
+public const unsigned int MSG_PARSE_COMPLETE = 0x31u;       // '1'
+public const unsigned int MSG_BIND_COMPLETE = 0x32u;        // '2'
+public const unsigned int MSG_CLOSE_COMPLETE = 0x33u;       // '3'
+public const unsigned int MSG_NO_DATA = 0x6Eu;              // 'n'
+public const unsigned int MSG_PORTAL_SUSPENDED = 0x73u;     // 's'
+public const unsigned int MSG_PARAMETER_DESCRIPTION = 0x74u; // 't'
+public const unsigned int MSG_ROW_DESCRIPTION = 0x54u;      // 'T'
+public const unsigned int MSG_DATA_ROW = 0x44u;             // 'D'
+public const unsigned int MSG_COMMAND_COMPLETE = 0x43u;     // 'C'
+public const unsigned int MSG_EMPTY_QUERY = 0x49u;          // 'I'
+public const unsigned int MSG_COPY_IN_RESPONSE = 0x47u;     // 'G'
+public const unsigned int MSG_COPY_OUT_RESPONSE = 0x48u;    // 'H'
+public const unsigned int MSG_COPY_BOTH_RESPONSE = 0x57u;   // 'W'
+public const unsigned int MSG_COPY_DATA = 0x64u;            // 'd'
+public const unsigned int MSG_COPY_DONE = 0x63u;            // 'c'
+
+// ===== Authentication request codes (body of MSG_AUTHENTICATION) =====
+public const unsigned long AUTH_OK = 0l;
+public const unsigned long AUTH_CLEARTEXT_PASSWORD = 3l;
+public const unsigned long AUTH_MD5_PASSWORD = 5l;
+public const unsigned long AUTH_SASL = 10l;
+public const unsigned long AUTH_SASL_CONTINUE = 11l;
+public const unsigned long AUTH_SASL_FINAL = 12l;
+
+// Largest message the client accepts (the server limits itself to 1 GiB - 1)
+public const unsigned long MAX_MESSAGE_SIZE = 0x40000000l;
+
+// ===== Byte helpers =====
+
+/**
+ * Returns the byte at the given index of a binary String as number from 0 to 255
+ */
+public inline f<unsigned int> pgByteAt(const String& data, unsigned long index) {
+    const char c = data[index];
+    return cast<unsigned int>(cast<byte>(c));
+}
+
+/**
+ * Turns a number from 0 to 255 into the char, that holds this byte
+ */
+public inline f<char> pgByteChar(unsigned int value) {
+    return cast<char>(cast<byte>(value & 0xFFu));
+}
+
+/**
+ * Appends a single byte to a binary String
+ */
+public inline p pgAppendByte(String& data, unsigned int value) {
+    data.append(pgByteChar(value));
+}
+
+/**
+ * Appends all bytes of a binary String to another one. `String.append(const String&)` stops at the first zero byte, so
+ * binary data has to go through this function.
+ */
+public inline p pgAppendBytes(String& data, const String& bytes) {
+    if !bytes.isEmpty() { data.append(bytes.getRaw(), bytes.getLength()); }
+}
+
+/**
+ * Copies a binary String to a byte array, that offers room for at least `bytes.getLength()` bytes
+ */
+public p pgCopyToBytes(const String& bytes, byte[] target) {
+    for unsigned long i = 0l; i < bytes.getLength(); i++ {
+        target[i] = cast<byte>(bytes[i]);
+    }
+}
+
+/**
+ * Turns the first `length` bytes of a byte array into a binary String
+ */
+public f<String> pgBytesToString(const byte[] bytes, unsigned long length) {
+    String converted = String();
+    for unsigned long i = 0l; i < length; i++ {
+        converted.append(cast<char>(bytes[i]));
+    }
+    return converted;
+}
+
+// ===== Writer =====
+
+/**
+ * Builds the body of a message
+ */
+public type PgWriter struct {
+    public String data
+}
+
+public p PgWriter.ctor() {
+    this.data = String();
+}
+
+public inline p PgWriter.u8(unsigned int value) {
+    pgAppendByte(this.data, value);
+}
+
+public p PgWriter.u16(unsigned int value) {
+    pgAppendByte(this.data, value >> 8);
+    pgAppendByte(this.data, value);
+}
+
+public p PgWriter.u32(unsigned long value) {
+    for long shift = 24l; shift >= 0l; shift -= 8l {
+        pgAppendByte(this.data, cast<unsigned int>((value >> cast<unsigned long>(shift)) & 0xFFl));
+    }
+}
+
+/**
+ * Appends a signed 32 bit integer (two's complement)
+ */
+public inline p PgWriter.i32(long value) {
+    this.u32(cast<unsigned long>(value) & 0xFFFFFFFFl);
+}
+
+/**
+ * Appends raw bytes, without a length or terminator
+ */
+public inline p PgWriter.bytes(const String& value) {
+    pgAppendBytes(this.data, value);
+}
+
+/**
+ * Appends a string with a terminating zero byte
+ */
+public p PgWriter.cstring(const String& value) {
+    pgAppendBytes(this.data, value);
+    pgAppendByte(this.data, 0u);
+}
+
+/**
+ * Appends a string with a terminating zero byte
+ */
+public p PgWriter.cstring(string value) {
+    this.data.append(value);
+    pgAppendByte(this.data, 0u);
+}
+
+/**
+ * Frames a message: the type byte, the length (including the 4 bytes of the length itself) and the body
+ */
+public f<String> pgFrame(unsigned int kind, const String& body) {
+    String message = String();
+    pgAppendByte(message, kind);
+    PgWriter length = PgWriter();
+    length.u32(body.getLength() + 4l);
+    pgAppendBytes(message, length.data);
+    pgAppendBytes(message, body);
+    return message;
+}
+
+// ===== Reader =====
+
+/**
+ * Reads the fields of a message body one after the other. Reading past the end yields zeros and empty strings and marks
+ * the reader as failed, so a malformed message can be detected once after reading all fields.
+ */
+public type PgReader struct {
+    public String data
+    public unsigned long pos
+    public bool failed
+}
+
+public p PgReader.ctor(const String& data) {
+    this.data = data;
+    this.pos = 0l;
+    this.failed = false;
+}
+
+public inline const f<unsigned long> PgReader.remaining() {
+    return this.pos < this.data.getLength() ? this.data.getLength() - this.pos : 0l;
+}
+
+public inline const f<bool> PgReader.atEnd() {
+    return this.pos >= this.data.getLength();
+}
+
+/**
+ * Checks if the next `count` bytes are available, and marks the reader as failed otherwise
+ */
+f<bool> PgReader.has(unsigned long count) {
+    if this.remaining() < count {
+        this.failed = true;
+        this.pos = this.data.getLength();
+        return false;
+    }
+    return true;
+}
+
+public p PgReader.skip(unsigned long count) {
+    if this.has(count) { this.pos += count; }
+}
+
+public f<unsigned int> PgReader.u8() {
+    if !this.has(1l) { return 0u; }
+    return pgByteAt(this.data, this.pos++);
+}
+
+public f<unsigned int> PgReader.u16() {
+    if !this.has(2l) { return 0u; }
+    const unsigned int value = (pgByteAt(this.data, this.pos) << 8) | pgByteAt(this.data, this.pos + 1l);
+    this.pos += 2l;
+    return value;
+}
+
+/**
+ * Reads a signed 16 bit integer
+ */
+public f<int> PgReader.i16() {
+    const unsigned int raw = this.u16();
+    return raw >= 0x8000u ? cast<int>(raw) - 0x10000 : cast<int>(raw);
+}
+
+public f<unsigned long> PgReader.u32() {
+    if !this.has(4l) { return 0l; }
+    unsigned long value = 0l;
+    for unsigned long i = 0l; i < 4l; i++ {
+        value = (value << 8l) | cast<unsigned long>(pgByteAt(this.data, this.pos + i));
+    }
+    this.pos += 4l;
+    return value;
+}
+
+/**
+ * Reads a signed 32 bit integer
+ */
+public f<long> PgReader.i32() {
+    const unsigned long raw = this.u32();
+    return raw >= 0x80000000l ? cast<long>(raw) - 0x100000000l : cast<long>(raw);
+}
+
+/**
+ * Reads the given number of bytes
+ */
+public f<String> PgReader.bytes(unsigned long count) {
+    if !this.has(count) { return String(); }
+    String value = String();
+    if count > 0l { pgAppendBytes(value, this.data.getSubstring(this.pos, cast<long>(count))); }
+    this.pos += count;
+    return value;
+}
+
+/**
+ * Reads a string up to the next zero byte and skips the zero byte
+ */
+public f<String> PgReader.cstring() {
+    String value = String();
+    while this.pos < this.data.getLength() {
+        const unsigned int b = pgByteAt(this.data, this.pos++);
+        if b == 0u { return value; }
+        pgAppendByte(value, b);
+    }
+    // No terminator
+    this.failed = true;
+    return value;
+}
+
+/**
+ * Reads everything that is left
+ */
+public f<String> PgReader.rest() {
+    return this.bytes(this.remaining());
+}

@@ -1,0 +1,660 @@
+// Std imports
+import "std/data/vector";
+import "std/iterator/array-iterator";
+import "std/os/env";
+import "std/os/mutex";
+import "std/os/thread";
+
+// Own imports
+import "postgres";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Integration tests against a real server. They run only if PG_TEST_HOST is set and are skipped otherwise; CI starts a
+// PostgreSQL server for them (see the `postgres` setup step of .github/workflows/ci.yml). This file imports the entry
+// file, so `spice test postgres-test.spice` runs the unit tests of the whole package as well.
+//
+//   PG_TEST_HOST, PG_TEST_PORT (default 5432)               Server
+//   PG_TEST_USER, PG_TEST_PASSWORD, PG_TEST_DATABASE        Account for the tests, with all rights on the database
+//   PG_TEST_EXTRA_AUTH (optional, "1")                      The users spice_md5 and spice_clear exist (password "secret"),
+//                                                           and log in with the methods md5 and password
+//   PG_TEST_SSL (optional, "1")                             The server accepts TLS connections
+//   PG_TEST_CA_FILE (optional)                              CA of the certificate of the server (for 127.0.0.1), for VERIFY_FULL
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Value of an env var, or the fallback if it is not set
+ */
+f<String> testEnv(string name, string fallback = "") {
+    Result<string> value = getEnv(name);
+    return value.isOk() ? String(value.unwrap()) : String(fallback);
+}
+
+/**
+ * Checks if the integration tests run, and says that they are skipped otherwise
+ */
+f<bool> integrationEnabled() {
+    if testEnv("PG_TEST_HOST").isEmpty() {
+        printf("PG_TEST_HOST is not set, skipping the integration test\n");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Options for the test account
+ */
+f<PgOptions> testOptions() {
+    PgOptions options = PgOptions();
+    options.host = testEnv("PG_TEST_HOST");
+    const String port = testEnv("PG_TEST_PORT", "5432");
+    unsigned short portNumber = 0s;
+    for unsigned long i = 0l; i < port.getLength(); i++ {
+        portNumber = portNumber * 10s + cast<unsigned short>(cast<int>(port[i]) - cast<int>('0'));
+    }
+    options.port = portNumber;
+    options.user = testEnv("PG_TEST_USER", "postgres");
+    options.password = testEnv("PG_TEST_PASSWORD");
+    options.database = testEnv("PG_TEST_DATABASE");
+    options.sslMode = PgSslMode::DISABLE;
+    options.timeoutMillis = 20000l;
+    return options;
+}
+
+/**
+ * Prints the details of a failed call
+ */
+p printFailure(const PgConnection& conn, string what) {
+    printf("%s failed: %d (%s) %s\n", what, conn.lastError.code, conn.lastError.sqlState.getRaw(), conn.lastError.message.getRaw());
+}
+
+/**
+ * Opens a connection with the given options, or panics
+ */
+f<PgConnection> openTestConnection(const PgOptions& options) {
+    PgConnection conn = PgConnection();
+    Result<bool> connected = conn.connect(options);
+    if connected.isErr() {
+        printFailure(conn, "connect");
+        panic(Error("Could not connect to the test server"));
+    }
+    return conn;
+}
+
+/**
+ * Runs a statement, or panics
+ */
+f<PgResult> mustQuery(PgConnection& conn, const String& sql) {
+    Result<PgResult> queried = conn.query(sql);
+    if queried.isErr() {
+        printFailure(conn, sql.getRaw());
+        panic(Error("A statement of the test failed"));
+    }
+    return queried.unwrap();
+}
+
+f<PgResult> mustQuery(PgConnection& conn, string sql) {
+    return mustQuery(conn, String(sql));
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testPgIntegrationConnectAndQuery() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    assert conn.isConnected();
+    assert !conn.isInTransaction();
+    assert !conn.serverVersion.isEmpty();
+    assert conn.getParameter("server_encoding") == "UTF8";
+    assert conn.getParameter("client_encoding") == "UTF8";
+    assert conn.processId > 0l;
+    const PgResult selected = mustQuery(conn, "SELECT 1 AS one, 'two' AS two, NULL AS nothing, 2.50 AS price, -3 AS negative, true AS yes, 1.5::float8 AS ratio");
+    assert selected.hasResultSet;
+    assert selected.getRowCount() == 1l;
+    assert selected.getColumnCount() == 7l;
+    assert selected.getLong(0l, "one") == 1l;
+    assert selected.getString(0l, "two") == "two";
+    assert selected.isNull(0l, "nothing");
+    assert selected.getString(0l, "price") == "2.50";
+    assert selected.getLong(0l, "negative") == -3l;
+    assert selected.getBool(0l, "yes");
+    assert selected.toJson() == "[{\"one\":1,\"two\":\"two\",\"nothing\":null,\"price\":2.50,\"negative\":-3,\"yes\":true,\"ratio\":1.5}]";
+    // A statement without rows
+    const PgResult set = mustQuery(conn, "SET application_name = 'spice-test'");
+    assert !set.hasResultSet;
+    assert set.commandTag == "SET";
+    // An empty result set keeps its columns
+    const PgResult empty = mustQuery(conn, "SELECT 1 AS one WHERE FALSE");
+    assert empty.hasResultSet;
+    assert empty.getRowCount() == 0l;
+    assert empty.getColumnCount() == 1l;
+    assert conn.ping().isOk();
+    // The empty statement
+    const PgResult nothing = mustQuery(conn, "");
+    assert !nothing.hasResultSet;
+    conn.close();
+    assert !conn.isConnected();
+    // Calls on a closed connection fail cleanly
+    assert conn.query("SELECT 1").isErr();
+    assert conn.lastError.sqlState == PG_CONNECTION_DOES_NOT_EXIST;
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationTypesAndParameters() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_pg_types");
+    mustQuery(conn, "CREATE TABLE spice_pg_types (id SERIAL PRIMARY KEY, si SMALLINT, i INT, bi BIGINT, nu NUMERIC(12,3), f4 REAL, f8 DOUBLE PRECISION, " +
+        "b BOOLEAN, t TEXT, vc VARCHAR(100), ch CHAR(3), d DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ, by BYTEA, js JSON, jb JSONB, " +
+        "u UUID, ar INT[], n INT NULL)");
+    const String insertSql = "INSERT INTO spice_pg_types (si, i, bi, nu, f4, f8, b, t, vc, ch, d, tm, ts, tz, by, js, jb, u, ar, n) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id";
+    String binary = String();
+    binary.append('\0');
+    binary.append(cast<char>(0xFF));
+    binary.append('\'');
+    binary.append('\\');
+    Vector<PgParam> params = Vector<PgParam>();
+    params.pushBack(PgParam(-32768));
+    params.pushBack(PgParam(-2147483647 - 1));
+    params.pushBack(PgParam(-9223372036854775807l - 1l));
+    params.pushBack(PgParam("-1234.5"));
+    params.pushBack(PgParam(3.5));
+    params.pushBack(PgParam(0.1));
+    params.pushBack(PgParam(true));
+    params.pushBack(PgParam("it's \"quoted\" \\ and 🌶️ spicy\nline 2"));
+    params.pushBack(PgParam("varchar"));
+    params.pushBack(PgParam("ab"));
+    params.pushBack(PgParam("2026-12-12"));
+    params.pushBack(PgParam("08:05:09.5"));
+    params.pushBack(PgParam("2026-12-12 08:05:09.000120"));
+    params.pushBack(PgParam("2026-12-12 08:05:09+02"));
+    params.pushBack(pgBlob(binary));
+    params.pushBack(PgParam("{\"spice\": [1, 2.5, \"hot\"]}"));
+    params.pushBack(PgParam("{\"spice\": [1, 2.5, \"hot\"]}"));
+    params.pushBack(PgParam("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
+    params.pushBack(PgParam("{1,2,NULL}"));
+    params.pushBack(pgNull());
+
+    Result<PgResult> inserted = conn.query(insertSql, params);
+    if inserted.isErr() { printFailure(conn, "insert"); }
+    assert inserted.isOk();
+    assert inserted.unwrap().hasResultSet;
+    assert inserted.unwrap().affectedRows == 1l;
+    assert inserted.unwrap().commandTag == "INSERT 0 1";
+    assert inserted.unwrap().getLong(0l, "id") == 1l;
+    // Once more as prepared statement
+    Result<PgStatement> prepared = conn.prepare(insertSql);
+    if prepared.isErr() { printFailure(conn, "prepare"); }
+    assert prepared.isOk();
+    assert prepared.unwrap().getParamCount() == 20l;
+    Result<PgResult> executed = conn.executeStatement(prepared.unwrap(), params);
+    if executed.isErr() { printFailure(conn, "execute"); }
+    assert executed.isOk();
+    assert executed.unwrap().getLong(0l, 0l) == 2l;
+    assert conn.closeStatement(prepared.unwrap()).isOk();
+
+    const PgResult rows = mustQuery(conn, "SELECT * FROM spice_pg_types ORDER BY id");
+    assert rows.getRowCount() == 2l;
+    for unsigned long row = 0l; row < 2l; row++ {
+        assert rows.getLong(row, "si") == -32768l;
+        assert rows.getLong(row, "i") == -2147483648l;
+        assert rows.getLong(row, "bi") == -9223372036854775807l - 1l;
+        assert rows.getString(row, "nu") == "-1234.500";
+        assert rows.getDouble(row, "f4") == 3.5;
+        assert rows.getDouble(row, "f8") == 0.1;
+        assert rows.getBool(row, "b");
+        assert rows.getString(row, "t") == "it's \"quoted\" \\ and 🌶️ spicy\nline 2";
+        assert rows.getString(row, "ch") == "ab ";
+        assert rows.getString(row, "d") == "2026-12-12";
+        assert rows.getString(row, "tm") == "08:05:09.5";
+        assert rows.getString(row, "ts") == "2026-12-12 08:05:09.00012";
+        assert rows.getBytes(row, "by") == binary;
+        assert rows.getString(row, "jb") == "{\"spice\": [1, 2.5, \"hot\"]}";
+        assert rows.getString(row, "u") == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert rows.getString(row, "ar") == "{1,2,NULL}";
+        assert rows.isNull(row, "n");
+    }
+    // JSON typing of the whole row
+    const PgResult first = mustQuery(conn, "SELECT si, bi, nu, b, js, jb, n, ar, d FROM spice_pg_types WHERE id = 1");
+    assert first.toJson() == "[{\"si\":-32768,\"bi\":\"-9223372036854775808\",\"nu\":-1234.500,\"b\":true,\"js\":{\"spice\": [1, 2.5, \"hot\"]}," +
+                             "\"jb\":{\"spice\": [1, 2.5, \"hot\"]},\"n\":null,\"ar\":\"{1,2,NULL}\",\"d\":\"2026-12-12\"}]";
+    // Parameters without a type of their own, and parameters with the kinds of the client
+    Vector<PgParam> typed = Vector<PgParam>();
+    typed.pushBack(PgParam(40));
+    typed.pushBack(PgParam(2));
+    typed.pushBack(PgParam("x"));
+    typed.pushBack(PgParam(false));
+    Result<PgResult> sum = conn.query("SELECT $1 + $2 AS sum, $3::text AS text, $4 AS flag", typed);
+    if sum.isErr() { printFailure(conn, "typed parameters"); }
+    assert sum.isOk();
+    assert sum.unwrap().getLong(0l, "sum") == 42l;
+    assert sum.unwrap().getString(0l, "text") == "x";
+    assert !sum.unwrap().getBool(0l, "flag");
+    mustQuery(conn, "DROP TABLE spice_pg_types");
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationErrors() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_pg_products");
+    mustQuery(conn, "CREATE TABLE spice_pg_products (id SERIAL PRIMARY KEY, name TEXT NOT NULL CONSTRAINT products_name_key UNIQUE, price INT CHECK (price >= 0))");
+    Vector<PgParam> params = Vector<PgParam>();
+    params.pushBack(PgParam("Chili"));
+    params.pushBack(PgParam(5));
+    assert conn.query("INSERT INTO spice_pg_products (name, price) VALUES ($1, $2)", params).isOk();
+    // Unique violation, with the details of the server
+    Result<PgResult> duplicate = conn.query("INSERT INTO spice_pg_products (name, price) VALUES ($1, $2)", params);
+    assert duplicate.isErr();
+    const Error duplicateError = duplicate.getErr();
+    assert duplicateError.getCode() == getPgErrorCode(String(PG_UNIQUE_VIOLATION));
+    assert conn.lastError.sqlState == PG_UNIQUE_VIOLATION;
+    assert conn.lastError.code == getPgErrorCode(String("23505"));
+    assert conn.lastError.getName() == "unique_violation";
+    assert conn.lastError.constraint == "products_name_key";
+    assert conn.lastError.table == "spice_pg_products";
+    assert conn.lastError.severity == "ERROR";
+    assert conn.lastError.detail.contains("already exists");
+    assert conn.isConnected();
+    // The connection is usable afterwards, and a successful call clears the error
+    assert conn.ping().isOk();
+    assert !conn.lastError.isSet();
+    // Other violations
+    Vector<PgParam> negative = Vector<PgParam>();
+    negative.pushBack(PgParam("Pepper"));
+    negative.pushBack(PgParam(-1));
+    assert conn.query("INSERT INTO spice_pg_products (name, price) VALUES ($1, $2)", negative).isErr();
+    assert conn.lastError.sqlState == PG_CHECK_VIOLATION;
+    Vector<PgParam> nulls = Vector<PgParam>();
+    nulls.pushBack(pgNull());
+    nulls.pushBack(PgParam(1));
+    assert conn.query("INSERT INTO spice_pg_products (name, price) VALUES ($1, $2)", nulls).isErr();
+    assert conn.lastError.sqlState == PG_NOT_NULL_VIOLATION;
+    assert conn.lastError.column == "name";
+    // Syntax errors have a position
+    assert conn.query("SELEC 1").isErr();
+    assert conn.lastError.sqlState == PG_SYNTAX_ERROR;
+    assert conn.lastError.position == 1l;
+    assert conn.query("SELECT * FROM spice_pg_missing").isErr();
+    assert conn.lastError.sqlState == PG_UNDEFINED_TABLE;
+    assert conn.query("SELECT nope FROM spice_pg_products").isErr();
+    assert conn.lastError.sqlState == PG_UNDEFINED_COLUMN;
+    // The number of parameters is checked by the server
+    assert conn.query("SELECT $1::int, $2::int", Vector<PgParam>()).isErr();
+    assert conn.isConnected();
+    assert conn.ping().isOk();
+    // A transaction with an error waits for the rollback
+    assert conn.begin().isOk();
+    assert conn.isInTransaction();
+    assert !conn.isTransactionFailed();
+    assert conn.query("SELECT 1/0").isErr();
+    assert conn.lastError.sqlState == "22012";
+    assert conn.isInTransaction();
+    assert conn.isTransactionFailed();
+    assert conn.query("SELECT 1").isErr();
+    assert conn.lastError.sqlState == "25P02";
+    assert conn.rollback().isOk();
+    assert !conn.isInTransaction();
+    assert conn.query("SELECT 1").isOk();
+    // Notices do not fail the call
+    mustQuery(conn, "DO $$ BEGIN RAISE NOTICE 'hot %', 'stuff'; END $$");
+    assert conn.lastNotice.message == "hot stuff";
+    assert conn.lastNotice.severity == "NOTICE";
+    mustQuery(conn, "DROP TABLE spice_pg_products");
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationPreparedStatements() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    Result<PgStatement> prepared = conn.prepare("SELECT $1::int + $2::int AS sum, $3::text AS label");
+    assert prepared.isOk();
+    const PgStatement statement = prepared.unwrap();
+    assert statement.getParamCount() == 3l;
+    assert statement.paramTypes.get(0l) == PG_TYPE_INT4;
+    assert statement.paramTypes.get(2l) == PG_TYPE_TEXT;
+    assert statement.columns.getSize() == 2l;
+    assert statement.columns.get(0l).name == "sum";
+    for int i = 0; i < 5; i++ {
+        Vector<PgParam> params = Vector<PgParam>();
+        params.pushBack(PgParam(i));
+        params.pushBack(PgParam(10));
+        params.pushBack(PgParam("run"));
+        Result<PgResult> executed = conn.executeStatement(statement, params);
+        assert executed.isOk();
+        assert executed.unwrap().getLong(0l, "sum") == cast<long>(i + 10);
+        assert executed.unwrap().getString(0l, "label") == "run";
+    }
+    // Wrong number of parameters
+    assert conn.executeStatement(statement, Vector<PgParam>()).isErr();
+    assert conn.lastError.sqlState == PG_PARAMETER_MISMATCH;
+    // A parameter, the server cannot convert
+    Vector<PgParam> invalid = Vector<PgParam>();
+    invalid.pushBack(PgParam("not a number"));
+    invalid.pushBack(PgParam(1));
+    invalid.pushBack(PgParam("x"));
+    assert conn.executeStatement(statement, invalid).isErr();
+    assert conn.lastError.sqlState == "22P02";
+    assert conn.isConnected();
+    // Invalid statements fail to prepare
+    assert conn.prepare("SELECT FROM WHERE").isErr();
+    assert conn.lastError.sqlState == PG_SYNTAX_ERROR;
+    // A closed statement is gone
+    assert conn.closeStatement(statement).isOk();
+    Vector<PgParam> again = Vector<PgParam>();
+    again.pushBack(PgParam(1));
+    again.pushBack(PgParam(1));
+    again.pushBack(PgParam("x"));
+    assert conn.executeStatement(statement, again).isErr();
+    assert conn.lastError.sqlState == "26000";
+    assert conn.ping().isOk();
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationMultipleStatementsAndTransactions() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_pg_tx");
+    Result<Vector<PgResult>> script = conn.queryAll("CREATE TABLE spice_pg_tx (id INT PRIMARY KEY, label TEXT); " +
+        "INSERT INTO spice_pg_tx VALUES (1, 'a'), (2, 'b'); SELECT count(*) AS n FROM spice_pg_tx; UPDATE spice_pg_tx SET label = 'c' WHERE id = 2");
+    if script.isErr() { printFailure(conn, "script"); }
+    assert script.isOk();
+    const Vector<PgResult> results = script.unwrap();
+    assert results.getSize() == 4l;
+    assert results.get(0l).commandTag == "CREATE TABLE";
+    assert results.get(1l).affectedRows == 2l;
+    assert results.get(2l).hasResultSet;
+    assert results.get(2l).getLong(0l, "n") == 2l;
+    assert results.get(3l).commandTag == "UPDATE 1";
+    // A script is atomic: a failing statement undoes the ones before it
+    assert conn.queryAll("INSERT INTO spice_pg_tx VALUES (3, 'd'); INSERT INTO spice_pg_tx VALUES (1, 'duplicate'); INSERT INTO spice_pg_tx VALUES (4, 'e')").isErr();
+    assert conn.lastError.sqlState == PG_UNIQUE_VIOLATION;
+    assert mustQuery(conn, "SELECT count(*) FROM spice_pg_tx").getLong(0l, 0l) == 2l;
+    // query() returns the first result of a script
+    const PgResult first = mustQuery(conn, "SELECT 1 AS first; SELECT 2 AS second");
+    assert first.getLong(0l, "first") == 1l;
+
+    // Commit and rollback
+    assert conn.begin().isOk();
+    assert conn.isInTransaction();
+    mustQuery(conn, "INSERT INTO spice_pg_tx VALUES (10, 'rolled back')");
+    assert conn.rollback().isOk();
+    assert !conn.isInTransaction();
+    assert mustQuery(conn, "SELECT count(*) FROM spice_pg_tx").getLong(0l, 0l) == 2l;
+    assert conn.begin().isOk();
+    mustQuery(conn, "INSERT INTO spice_pg_tx VALUES (11, 'committed')");
+    assert conn.commit().isOk();
+    assert mustQuery(conn, "SELECT count(*) FROM spice_pg_tx").getLong(0l, 0l) == 3l;
+    mustQuery(conn, "DROP TABLE spice_pg_tx");
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationLargeValues() {
+    if !integrationEnabled() { return true; }
+    PgConnection conn = openTestConnection(testOptions());
+    // Many rows
+    const PgResult series = mustQuery(conn, "SELECT g AS n, repeat('x', 100) AS filler FROM generate_series(1, 20000) AS g");
+    assert series.getRowCount() == 20000l;
+    assert series.getLong(19999l, "n") == 20000l;
+    assert series.getString(0l, "filler").getLength() == 100l;
+    // A large parameter and a large value, with every byte value in it
+    String big = String();
+    for unsigned long i = 0l; i < 1000000l; i++ {
+        big.append(cast<char>(0x61 + cast<int>(i % 26l)));
+    }
+    Vector<PgParam> params = Vector<PgParam>();
+    params.pushBack(PgParam(big));
+    Result<PgResult> echoed = conn.query("SELECT $1::text AS big, length($1::text) AS length", params);
+    assert echoed.isOk();
+    assert echoed.unwrap().getLong(0l, "length") == 1000000l;
+    assert echoed.unwrap().getString(0l, "big") == big;
+    String bytes = String();
+    for int i = 0; i < 256; i++ { bytes.append(cast<char>(cast<byte>(i))); }
+    Vector<PgParam> blob = Vector<PgParam>();
+    blob.pushBack(pgBlob(bytes));
+    Result<PgResult> blobEchoed = conn.query("SELECT $1::bytea AS data", blob);
+    assert blobEchoed.isOk();
+    assert blobEchoed.unwrap().getBytes(0l, "data") == bytes;
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationSessionSettings() {
+    if !integrationEnabled() { return true; }
+    PgOptions options = testOptions();
+    options.applicationName = String("spice-postgres-test");
+    options.setParameter("search_path", "pg_catalog");
+    options.addInitCommand("SET TIME ZONE 'UTC'");
+    PgConnection conn = openTestConnection(options);
+    assert mustQuery(conn, "SHOW application_name").getString(0l, 0l) == "spice-postgres-test";
+    assert mustQuery(conn, "SHOW search_path").getString(0l, 0l) == "pg_catalog";
+    assert conn.getParameter("TimeZone") == "UTC";
+    assert mustQuery(conn, "SELECT '2026-12-12 12:00:00+02'::timestamptz AS t").getString(0l, "t") == "2026-12-12 10:00:00+00";
+    // A reset forgets the session state and sets up the init commands again
+    mustQuery(conn, "SET TIME ZONE 'Europe/Berlin'");
+    assert conn.resetSession().isOk();
+    assert mustQuery(conn, "SHOW timezone").getString(0l, 0l) == "UTC";
+    // A failing init command makes the connection fail
+    PgOptions broken = testOptions();
+    broken.addInitCommand("SELEC 1");
+    PgConnection failing = PgConnection();
+    assert failing.connect(broken).isErr();
+    assert failing.lastError.sqlState == PG_SYNTAX_ERROR;
+    assert !failing.isConnected();
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationAuthentication() {
+    if !integrationEnabled() { return true; }
+    // A wrong password is rejected by the server
+    PgOptions wrong = testOptions();
+    wrong.password = String("definitely not the password");
+    PgConnection conn = PgConnection();
+    assert conn.connect(wrong).isErr();
+    assert conn.lastError.sqlState == PG_INVALID_PASSWORD;
+    assert conn.lastError.getName() == "invalid_password";
+    assert !conn.isConnected();
+    // An unknown user and an unknown database as well
+    PgOptions unknownDatabase = testOptions();
+    unknownDatabase.database = String("spice_no_such_database");
+    assert conn.connect(unknownDatabase).isErr();
+    assert conn.lastError.sqlState == "3D000";
+    // Nothing listens there
+    PgOptions nowhere = testOptions();
+    nowhere.port = 1s;
+    assert conn.connect(nowhere).isErr();
+    assert conn.lastError.sqlState == PG_UNABLE_TO_CONNECT;
+    // The connection object can be reused for a successful connect
+    assert conn.connect(testOptions()).isOk();
+    assert conn.lastError.sqlState.isEmpty();
+    conn.close();
+
+    // Other authentication methods of the server
+    if testEnv("PG_TEST_EXTRA_AUTH") == "1" {
+        foreach const string user : ["spice_md5", "spice_clear"] {
+            PgOptions options = testOptions();
+            options.user = String(user);
+            options.password = String("secret");
+            PgConnection other = PgConnection();
+            Result<bool> connected = other.connect(options);
+            if connected.isErr() { printFailure(other, user); }
+            assert connected.isOk();
+            assert mustQuery(other, "SELECT current_user AS name").getString(0l, "name") == user;
+            other.close();
+            options.password = String("wrong");
+            assert other.connect(options).isErr();
+            assert other.lastError.sqlState == PG_INVALID_PASSWORD;
+        }
+    }
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationTls() {
+    if !integrationEnabled() { return true; }
+    if testEnv("PG_TEST_SSL") != "1" {
+        // A server without TLS: modes that require it fail, PREFER falls back to plain TCP
+        PgOptions required = testOptions();
+        required.sslMode = PgSslMode::REQUIRE;
+        PgConnection conn = PgConnection();
+        assert conn.connect(required).isErr();
+        assert conn.lastError.sqlState == PG_UNABLE_TO_CONNECT;
+        PgOptions preferred = testOptions();
+        preferred.sslMode = PgSslMode::PREFER;
+        assert conn.connect(preferred).isOk();
+        assert !conn.secure;
+        conn.close();
+        return true;
+    }
+    PgOptions required = testOptions();
+    required.sslMode = PgSslMode::REQUIRE;
+    PgConnection conn = openTestConnection(required);
+    assert conn.secure;
+    assert mustQuery(conn, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").getBool(0l, 0l);
+    assert mustQuery(conn, "SELECT 'secret' AS s").getString(0l, "s") == "secret";
+    conn.close();
+    PgOptions preferred = testOptions();
+    preferred.sslMode = PgSslMode::PREFER;
+    PgConnection second = openTestConnection(preferred);
+    assert second.secure;
+    second.close();
+    // The certificate is self-signed, so verification fails without its CA
+    PgOptions verified = testOptions();
+    verified.sslMode = PgSslMode::VERIFY_CA;
+    PgConnection third = PgConnection();
+    verified.sslCaFile = String("/nonexistent/ca.pem");
+    assert third.connect(verified).isErr();
+    assert third.lastError.sqlState == PG_UNABLE_TO_CONNECT;
+    const String caFile = testEnv("PG_TEST_CA_FILE");
+    if !caFile.isEmpty() {
+        verified.sslCaFile = caFile;
+        assert third.connect(verified).isOk();
+        assert third.secure;
+        third.close();
+        verified.sslMode = PgSslMode::VERIFY_FULL;
+        assert third.connect(verified).isOk();
+        third.close();
+        // The host name does not match the certificate
+        verified.host = String("localhost");
+        assert third.connect(verified).isErr();
+    }
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationTimeoutAndCopy() {
+    if !integrationEnabled() { return true; }
+    // A read, that takes longer than the timeout, loses the connection
+    PgOptions options = testOptions();
+    options.timeoutMillis = 300l;
+    PgConnection conn = openTestConnection(options);
+    assert conn.query("SELECT pg_sleep(3)").isErr();
+    assert conn.lastError.sqlState == PG_CONNECTION_FAILURE;
+    assert !conn.isConnected();
+    assert conn.query("SELECT 1").isErr();
+    assert conn.lastError.sqlState == PG_CONNECTION_DOES_NOT_EXIST;
+
+    // COPY FROM STDIN is refused without blocking the connection
+    PgConnection copy = openTestConnection(testOptions());
+    mustQuery(copy, "CREATE TEMP TABLE spice_pg_copy (id INT)");
+    assert copy.query("COPY spice_pg_copy FROM STDIN").isErr();
+    assert copy.isConnected();
+    assert copy.ping().isOk();
+    copy.close();
+    return true;
+}
+
+#[test]
+f<bool> testPgIntegrationPool() {
+    if !integrationEnabled() { return true; }
+    PgPool pool = PgPool(testOptions(), 2l);
+    PgConnection first = PgConnection();
+    PgConnection second = PgConnection();
+    assert pool.acquire(first).isOk();
+    assert pool.acquire(second).isOk();
+    assert pool.getOpenCount() == 2l;
+    assert first.processId != second.processId;
+    const unsigned long firstId = first.processId;
+    pool.release(first);
+    assert !first.isConnected();
+    assert pool.getIdleCount() == 1l;
+    // The idle connection is reused
+    PgConnection third = PgConnection();
+    assert pool.acquire(third).isOk();
+    assert third.processId == firstId;
+    assert mustQuery(third, "SELECT 1").getLong(0l, 0l) == 1l;
+    // A connection with an open transaction is not reused
+    assert third.begin().isOk();
+    pool.release(third);
+    assert pool.getOpenCount() == 1l;
+    assert pool.getIdleCount() == 0l;
+    pool.release(second);
+    assert pool.getIdleCount() == 1l;
+    // A connection, that the server closed meanwhile, is replaced
+    PgConnection killer = openTestConnection(testOptions());
+    PgConnection idle = PgConnection();
+    assert pool.acquire(idle).isOk();
+    const unsigned long idleId = idle.processId;
+    pool.release(idle);
+    Vector<PgParam> params = Vector<PgParam>();
+    params.pushBack(PgParam(cast<long>(idleId)));
+    assert killer.query("SELECT pg_terminate_backend($1::int)", params).isOk();
+    killer.close();
+    pool.pingAfterIdleMillis = 0l;
+    PgConnection replaced = PgConnection();
+    assert pool.acquire(replaced).isOk();
+    assert replaced.processId != idleId;
+    assert mustQuery(replaced, "SELECT 1").getLong(0l, 0l) == 1l;
+    pool.release(replaced);
+
+    // Several threads share the pool, more threads than connections
+    Mutex counterMutex = Mutex();
+    int successes = 0;
+    PgPool* poolPtr = &pool;
+    Vector<Thread> threads = Vector<Thread>();
+    for int t = 0; t < 4; t++ {
+        threads.pushBack(Thread(p() {
+            for int i = 0; i < 10; i++ {
+                PgConnection conn = PgConnection();
+                if poolPtr.acquire(conn).isOk() {
+                    Result<PgResult> selected = conn.query("SELECT pg_sleep(0.01), pg_backend_pid() AS id");
+                    poolPtr.release(conn);
+                    if selected.isOk() {
+                        counterMutex.acquire();
+                        successes++;
+                        counterMutex.release();
+                    }
+                }
+            }
+        }));
+    }
+    for unsigned long t = 0l; t < threads.getSize(); t++ {
+        Thread& thread = threads.get(t);
+        assert thread.run().isOk();
+    }
+    for unsigned long t = 0l; t < threads.getSize(); t++ {
+        Thread& thread = threads.get(t);
+        assert thread.join().isOk();
+    }
+    assert successes == 40;
+    assert pool.getOpenCount() <= 2l;
+
+    pool.close();
+    assert pool.getOpenCount() == 0l;
+    PgConnection afterClose = PgConnection();
+    assert pool.acquire(afterClose).isErr();
+    return true;
+}

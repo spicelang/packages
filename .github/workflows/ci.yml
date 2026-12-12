@@ -99,6 +99,43 @@ jobs:
             echo "MYSQL_TEST_CA_FILE=$RUNNER_TEMP/mysql-ca.pem"
           } >> "$GITHUB_ENV"
 
+      - name: Setup PostgreSQL
+        # Throw-away PostgreSQL server for the integration tests of the postgres package (postgres-test.spice), which read its
+        # address and accounts from the PG_TEST_* env vars. It runs with TLS (self-signed certificate for 127.0.0.1) and has
+        # users for the authentication methods md5 and password, next to the default SCRAM-SHA-256
+        if: contains(matrix.setup, 'postgres')
+        run: |
+          certs="$RUNNER_TEMP/pg-certs"
+          mkdir -p "$certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$certs/server.key" -out "$certs/server.crt" \
+            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1"
+          docker run -d --name postgres -p 5432:5432 -v "$certs":/src:ro -e POSTGRES_PASSWORD=root -e POSTGRES_DB=spice_test \
+            -e POSTGRES_USER=spice --entrypoint bash postgres:17 -c 'mkdir /certs && cp /src/server.crt /src/server.key /certs/ \
+            && chown postgres:postgres /certs/* && chmod 600 /certs/server.key && exec docker-entrypoint.sh postgres -c ssl=on \
+            -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key'
+          # The init phase of the image runs a server without networking, so TCP answers only once it is done
+          for attempt in $(seq 1 90); do
+            if docker exec postgres pg_isready -h 127.0.0.1 -U spice --quiet 2>/dev/null; then break; fi
+            if [ "$attempt" = 90 ]; then docker logs postgres; exit 1; fi
+            sleep 2
+          done
+          docker exec postgres psql -U spice -d spice_test -v ON_ERROR_STOP=1 \
+            -c "SET password_encryption = 'md5'; CREATE ROLE spice_md5 LOGIN PASSWORD 'secret'" \
+            -c "CREATE ROLE spice_clear LOGIN PASSWORD 'secret'"
+          docker exec postgres bash -c 'hba=/var/lib/postgresql/data/pg_hba.conf
+            { echo "host spice_test spice_md5 all md5"; echo "host spice_test spice_clear all password"; cat "$hba"; } > /tmp/hba
+            cat /tmp/hba > "$hba" && psql -U spice -d spice_test -c "SELECT pg_reload_conf()"'
+          {
+            echo "PG_TEST_HOST=127.0.0.1"
+            echo "PG_TEST_PORT=5432"
+            echo "PG_TEST_USER=spice"
+            echo "PG_TEST_PASSWORD=root"
+            echo "PG_TEST_DATABASE=spice_test"
+            echo "PG_TEST_EXTRA_AUTH=1"
+            echo "PG_TEST_SSL=1"
+            echo "PG_TEST_CA_FILE=$certs/server.crt"
+          } >> "$GITHUB_ENV"
+
       - name: Install package dependencies
         # The packages of this repository, that the package depends on, are installed from the checkout instead of the
         # registry, so that a change to a dependency is tested with its dependents. All of them go flat into the

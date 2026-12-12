@@ -75,6 +75,30 @@ jobs:
           cache-key-suffix: linux-x64
           use-ccache: "false"
 
+      - name: Setup MySQL
+        # Throw-away MySQL server for the integration tests of the mysql package (mysql-test.spice), which read its address
+        # and accounts from the MYSQL_TEST_* env vars. Same version as the server of Spice Rack
+        if: contains(matrix.setup, 'mysql')
+        run: |
+          docker run -d --name mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=spice_test \
+            -e MYSQL_USER=spice -e MYSQL_PASSWORD=spice mysql:26.10
+          # The init phase of the image runs a server without networking, so TCP answers only once it is done
+          for attempt in $(seq 1 90); do
+            if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot -proot --silent 2>/dev/null; then break; fi
+            if [ "$attempt" = 90 ]; then docker logs mysql; exit 1; fi
+            sleep 2
+          done
+          docker cp mysql:/var/lib/mysql/ca.pem "$RUNNER_TEMP/mysql-ca.pem"
+          {
+            echo "MYSQL_TEST_HOST=127.0.0.1"
+            echo "MYSQL_TEST_PORT=3306"
+            echo "MYSQL_TEST_USER=spice"
+            echo "MYSQL_TEST_PASSWORD=spice"
+            echo "MYSQL_TEST_DATABASE=spice_test"
+            echo "MYSQL_TEST_ROOT_PASSWORD=root"
+            echo "MYSQL_TEST_CA_FILE=$RUNNER_TEMP/mysql-ca.pem"
+          } >> "$GITHUB_ENV"
+
       - name: Install package dependencies
         # The packages of this repository, that the package depends on, are installed from the checkout instead of the
         # registry, so that a change to a dependency is tested with its dependents. All of them go flat into the

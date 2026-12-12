@@ -1,0 +1,253 @@
+#![core.compiler.warnings.ignore]
+
+// Std imports
+import "std/bindings/openssl/openssl"; // Links libssl and libcrypto, which provide the RSA encryption below
+import "std/crypto/sha1";
+import "std/crypto/sha256";
+
+// Own imports
+import "protocol";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Authentication methods (plugins) of the MySQL protocol:
+//  - mysql_native_password: SHA-1 challenge/response
+//  - caching_sha2_password: SHA-256 challenge/response (fast path), the password itself over TLS or encrypted with the
+//    RSA public key of the server (full authentication)
+//  - sha256_password: the password over TLS or encrypted with the RSA public key of the server
+// https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_authentication_methods.html
+// ---------------------------------------------------------------------------------------------------------------------
+
+public const string AUTH_NATIVE_PASSWORD = "mysql_native_password";
+public const string AUTH_CACHING_SHA2_PASSWORD = "caching_sha2_password";
+public const string AUTH_SHA256_PASSWORD = "sha256_password";
+public const string AUTH_CLEAR_PASSWORD = "mysql_clear_password";
+
+// ===== OpenSSL (EVP public key API) =====
+type ExtBio alias byte*;     // BIO*
+type ExtPkey alias byte*;    // EVP_PKEY*
+type ExtPkeyCtx alias byte*; // EVP_PKEY_CTX*
+
+const int RSA_PKCS1_OAEP_PADDING = 4;
+
+ext f<ExtBio> BIO_new_mem_buf(byte* /*buf*/, int /*len*/);
+ext f<int> BIO_free(ExtBio /*bio*/);
+ext f<ExtPkey> PEM_read_bio_PUBKEY(ExtBio /*bio*/, ExtPkey* /*x*/, byte* /*cb*/, byte* /*u*/);
+ext p EVP_PKEY_free(ExtPkey /*pkey*/);
+ext f<ExtPkeyCtx> EVP_PKEY_CTX_new(ExtPkey /*pkey*/, byte* /*engine*/);
+ext p EVP_PKEY_CTX_free(ExtPkeyCtx /*ctx*/);
+ext f<int> EVP_PKEY_encrypt_init(ExtPkeyCtx /*ctx*/);
+ext f<int> EVP_PKEY_CTX_set_rsa_padding(ExtPkeyCtx /*ctx*/, int /*padding*/);
+ext f<int> EVP_PKEY_encrypt(ExtPkeyCtx /*ctx*/, byte* /*out*/, unsigned long* /*outlen*/, byte* /*in*/, unsigned long /*inlen*/);
+
+// ===== Digests =====
+
+/**
+ * Raw SHA-1 digest (20 bytes) of binary data
+ */
+public f<String> mysqlSha1(const String& data) {
+    Sha1 hasher = Sha1();
+    hasher.update(data);
+    byte[20] digest;
+    hasher.finalizeInto(digest);
+    return mysqlBytesToString(digest, 20l);
+}
+
+/**
+ * Raw SHA-256 digest (32 bytes) of binary data
+ */
+public f<String> mysqlSha256(const String& data) {
+    Sha256 hasher = Sha256();
+    hasher.update(data);
+    byte[32] digest;
+    hasher.finalizeInto(digest);
+    return mysqlBytesToString(digest, 32l);
+}
+
+/**
+ * XOR of two binary strings, the second one is repeated if it is shorter than the first one
+ */
+public f<String> mysqlXor(const String& data, const String& key) {
+    String mixed = String();
+    const unsigned long keyLength = key.getLength();
+    for unsigned long i = 0l; i < data.getLength(); i++ {
+        const unsigned int keyByte = keyLength > 0l ? mysqlByteAt(key, i % keyLength) : 0u;
+        mysqlAppendByte(mixed, mysqlByteAt(data, i) ^ keyByte);
+    }
+    return mixed;
+}
+
+/**
+ * The nonce (scramble) of the server, without the zero byte, that some servers append to it
+ */
+public f<String> mysqlTrimNonce(const String& nonce) {
+    if nonce.getLength() > 20l { return nonce.getSubstring(0l, 20l); }
+    return nonce;
+}
+
+// ===== Scrambles =====
+
+/**
+ * Response of mysql_native_password: SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))
+ */
+public f<String> mysqlScrambleNativePassword(const String& password, const String& nonce) {
+    if password.isEmpty() { return String(); }
+    const String stage1 = mysqlSha1(password);
+    const String stage2 = mysqlSha1(stage1);
+    String salted = mysqlTrimNonce(nonce);
+    mysqlAppendBytes(salted, stage2);
+    const String stage3 = mysqlSha1(salted);
+    return mysqlXor(stage1, stage3);
+}
+
+/**
+ * Response of caching_sha2_password: SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)
+ */
+public f<String> mysqlScrambleCachingSha2Password(const String& password, const String& nonce) {
+    if password.isEmpty() { return String(); }
+    const String stage1 = mysqlSha256(password);
+    String salted = mysqlSha256(stage1);
+    mysqlAppendBytes(salted, mysqlTrimNonce(nonce));
+    const String stage2 = mysqlSha256(salted);
+    return mysqlXor(stage1, stage2);
+}
+
+/**
+ * The password as sent over a secure connection: in clear text with a terminating zero byte
+ */
+public f<String> mysqlClearPassword(const String& password) {
+    String data = String();
+    mysqlAppendBytes(data, password);
+    mysqlAppendByte(data, 0u);
+    return data;
+}
+
+// ===== RSA =====
+
+/**
+ * Encrypts the password for the full authentication of caching_sha2_password and sha256_password over a connection
+ * without TLS: the zero-terminated password, XORed with the nonce, encrypted with RSA-OAEP and the public key of the
+ * server (PEM, "BEGIN PUBLIC KEY").
+ *
+ * @param password Password of the user
+ * @param nonce Nonce of the server
+ * @param publicKeyPem Public key of the server in the PEM format
+ * @return Encrypted password, or an error if the key cannot be read or the password is too long for it
+ */
+public f<Result<String>> mysqlEncryptPasswordRsa(const String& password, const String& nonce, const String& publicKeyPem) {
+    const String plain = mysqlXor(mysqlClearPassword(password), mysqlTrimNonce(nonce));
+
+    string errorMessage = "";
+    String encrypted = String();
+    ExtBio bio = nil<ExtBio>;
+    unsafe {
+        bio = BIO_new_mem_buf(cast<byte*>(publicKeyPem.getRaw()), cast<int>(publicKeyPem.getLength()));
+    }
+    ExtPkey pkey = nil<ExtPkey>;
+    if bio != nil<ExtBio> {
+        pkey = PEM_read_bio_PUBKEY(bio, nil<ExtPkey*>, nil<byte*>, nil<byte*>);
+        const int _ = BIO_free(bio);
+    }
+    if pkey == nil<ExtPkey> {
+        errorMessage = "The public key of the server could not be read";
+    } else {
+        ExtPkeyCtx ctx = EVP_PKEY_CTX_new(pkey, nil<byte*>);
+        if ctx == nil<ExtPkeyCtx> || EVP_PKEY_encrypt_init(ctx) <= 0 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0 {
+            errorMessage = "The public key of the server cannot be used for encryption";
+        } else {
+            byte[1024] output; // Room for keys of up to 8192 bits
+            unsigned long outputLength = 1024l;
+            byte[1024] input;
+            mysqlCopyToBytes(plain.getLength() < 1024l ? plain : String(), input);
+            int encryptResult = 0;
+            unsafe {
+                encryptResult = EVP_PKEY_encrypt(ctx, cast<byte*>(&output), &outputLength, cast<byte*>(&input), plain.getLength());
+            }
+            if encryptResult <= 0 || plain.getLength() >= 1024l {
+                errorMessage = "The password could not be encrypted with the public key of the server (too long?)";
+            } else {
+                encrypted = mysqlBytesToString(output, outputLength);
+            }
+        }
+        if ctx != nil<ExtPkeyCtx> { EVP_PKEY_CTX_free(ctx); }
+        EVP_PKEY_free(pkey);
+    }
+
+    if errorMessage != "" { return err<String>(errorMessage); }
+    return ok(encrypted);
+}
+
+// ===== Tests =====
+
+f<String> mysqlFromHex(string hex) {
+    String bytes = String();
+    const String text = String(hex);
+    for unsigned long i = 0l; i + 1l < text.getLength(); i += 2l {
+        unsigned int value = 0u;
+        for unsigned long j = i; j < i + 2l; j++ {
+            const char c = text[j];
+            const unsigned int digit = c >= 'a' ? cast<unsigned int>(c) - cast<unsigned int>('a') + 10u : cast<unsigned int>(c) - cast<unsigned int>('0');
+            value = value * 16u + digit;
+        }
+        mysqlAppendByte(bytes, value);
+    }
+    return bytes;
+}
+
+#[test]
+f<bool> testMysqlDigests() {
+    assert mysqlSha1(String("abc")) == mysqlFromHex("a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert mysqlSha256(String("abc")) == mysqlFromHex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    return true;
+}
+
+#[test]
+f<bool> testMysqlNativePasswordScramble() {
+    const String nonce = mysqlFromHex("3a2a6b2f50695b5d2c1c3b0e766b06216e294a74");
+    const String scramble = mysqlScrambleNativePassword(String("secret"), nonce);
+    assert scramble == mysqlFromHex("5758ab8433b59a1b49ccdcdaa8a1e61844e40728");
+    // XOR with SHA1(nonce + SHA1(SHA1(password))) gives SHA1(password) back
+    String salted = nonce;
+    mysqlAppendBytes(salted, mysqlSha1(mysqlSha1(String("secret"))));
+    assert mysqlXor(scramble, mysqlSha1(salted)) == mysqlSha1(String("secret"));
+    assert mysqlScrambleNativePassword(String(), nonce).isEmpty();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlCachingSha2Scramble() {
+    String nonce = mysqlFromHex("3a2a6b2f50695b5d2c1c3b0e766b06216e294a74");
+    mysqlAppendByte(nonce, 0u); // Trailing zero byte of the handshake is ignored
+    const String scramble = mysqlScrambleCachingSha2Password(String("secret"), nonce);
+    assert scramble == mysqlFromHex("8a5bdc7a2b3c3b4aa4b00b52b976a31104c02faf989ed6451be6bc786097369c");
+    String salted = mysqlSha256(mysqlSha256(String("secret")));
+    mysqlAppendBytes(salted, mysqlTrimNonce(nonce));
+    assert mysqlXor(scramble, mysqlSha256(salted)) == mysqlSha256(String("secret"));
+    assert mysqlScrambleCachingSha2Password(String(), nonce).isEmpty();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlRsaRejectsInvalidKey() {
+    const Result<String> encrypted = mysqlEncryptPasswordRsa(String("pw"), String("nonce"), String("not a key"));
+    assert encrypted.isErr();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlRsaEncryptsWithPublicKey() {
+    // 2048 bit test key, the ciphertext has the size of the modulus
+    const String pem = String(
+    "-----BEGIN PUBLIC KEY-----\n" +
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA23NsFvSQmWg0C2V97J0C\n" +
+    "23WLhBL5lCHF7px1Qj4zu8v28flFCBOyQnN8LicRR02YIaR6juMb+5wNINmie8ZI\n" +
+    "ROYXYZvunFE4iD4/jy1AVK/lrKU1kvNciQO9JOXpKIfIrJMQW3JnLr79ina9ycKr\n" +
+    "5B2pgMxkY2V9sOu0XUoL8vl22GkvJDmRN9QLcsglAEyOPBMrxzMv5yAk53RIApy2\n" +
+    "g/sM6q1/S6+lVe+IfT0/5KAOBww/3zT1Lrtx1dPxXzrQW6Qk/p4vUnPWfchNg8BK\n" +
+    "XBAepB8qafF72AvFkXwTBx7pCZPkcjJjbptUCWimv8fNQlWvuC1js/tLgyVbi27V\n" +
+    "QwIDAQAB\n" +
+    "-----END PUBLIC KEY-----\n");
+    Result<String> encrypted = mysqlEncryptPasswordRsa(String("secret"), String("01234567890123456789"), pem);
+    assert encrypted.isOk();
+    assert encrypted.unwrap().getLength() == 256l;
+    return true;
+}

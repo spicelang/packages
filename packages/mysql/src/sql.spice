@@ -1,0 +1,351 @@
+#![core.compiler.warnings.ignore]
+
+// Std imports
+import "std/data/vector";
+
+// Own imports
+import "protocol";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SQL text helpers: quoting of string literals and identifiers, formatting of numbers as SQL literals and the
+// substitution of `?` placeholders with literals (client-side parameter binding of the text protocol).
+// ---------------------------------------------------------------------------------------------------------------------
+
+ext f<int> snprintf(char* /*buffer*/, unsigned long /*size*/, string /*format*/, ...);
+ext f<double> strtod(string /*text*/, char** /*end*/);
+
+// ===== Literals =====
+
+/**
+ * Quotes a string as SQL string literal. With backslash escapes (the default of MySQL), the special characters are
+ * escaped like mysql_real_escape_string() does. If the server runs in the NO_BACKSLASH_ESCAPES SQL mode, a backslash is
+ * an ordinary character and only quotes are doubled.
+ * Note: This is safe for the character sets utf8mb4, utf8mb3, latin1, ascii and binary, but not for multi-byte character
+ * sets like gbk, sjis or big5, where a backslash byte can be part of a character.
+ *
+ * @param value String to quote
+ * @param noBackslashEscapes The server runs in the NO_BACKSLASH_ESCAPES SQL mode
+ * @return Quoted literal, including the surrounding single quotes
+ */
+public f<String> mysqlQuoteString(const String& value, bool noBackslashEscapes = false) {
+    String quoted = String("'");
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const char c = value[i];
+        if noBackslashEscapes {
+            if c == '\'' { quoted.append('\''); }
+            quoted.append(c);
+            continue;
+        }
+        switch cast<unsigned int>(cast<byte>(c)) {
+            case 0u: { quoted.append("\\0"); }
+            case 0x0Au: { quoted.append("\\n"); }
+            case 0x0Du: { quoted.append("\\r"); }
+            case 0x1Au: { quoted.append("\\Z"); }
+            case 0x5Cu: { quoted.append("\\\\"); }
+            case 0x27u: { quoted.append("\\'"); }
+            case 0x22u: { quoted.append("\\\""); }
+            default: { quoted.append(c); }
+        }
+    }
+    quoted.append('\'');
+    return quoted;
+}
+
+/**
+ * Formats binary data as hexadecimal SQL literal (X'0A1B'), which is independent of the character set and SQL mode
+ */
+public f<String> mysqlHexLiteral(const String& value) {
+    const string digits = "0123456789ABCDEF";
+    String literal = String("X'");
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const unsigned int b = mysqlByteAt(value, i);
+        literal.append(digits[b >> 4]);
+        literal.append(digits[b & 0xFu]);
+    }
+    literal.append('\'');
+    return literal;
+}
+
+/**
+ * Quotes an identifier (e.g. a table or column name) with backticks
+ */
+public f<String> mysqlQuoteIdentifier(const String& name) {
+    String quoted = String("`");
+    for unsigned long i = 0l; i < name.getLength(); i++ {
+        const char c = name[i];
+        if c == '`' { quoted.append('`'); }
+        quoted.append(c);
+    }
+    quoted.append('`');
+    return quoted;
+}
+
+// ===== Numbers =====
+
+/**
+ * Formats a double with the given number of significant digits (printf "%.*g")
+ */
+f<String> mysqlFormatDoubleDigits(double value, int digits) {
+    char[64] buffer;
+    int length = 0;
+    unsafe {
+        length = snprintf(cast<char*>(&buffer), 64l, "%.*g", digits, value);
+    }
+    String formatted = String();
+    for int i = 0; i < length && i < 63; i++ {
+        formatted.append(buffer[i]);
+    }
+    return formatted;
+}
+
+/**
+ * Parses a decimal number, like strtod does
+ */
+public f<double> mysqlParseDouble(const String& text) {
+    double value = 0.0;
+    unsafe {
+        value = strtod(text.getRaw(), nil<char**>);
+    }
+    return value;
+}
+
+/**
+ * Checks if a double is neither infinite nor NaN
+ */
+public f<bool> mysqlIsFinite(double value) {
+    return value == value && value - value == 0.0;
+}
+
+/**
+ * Formats a double with the fewest significant digits, that read back as the same value (like MySQL and JavaScript
+ * print numbers), e.g. 0.1 instead of 0.10000000000000001
+ */
+public f<String> mysqlFormatDouble(double value) {
+    if !mysqlIsFinite(value) { return value != value ? String("NaN") : String(value > 0.0 ? "Infinity" : "-Infinity"); }
+    for int digits = 1; digits < 17; digits++ {
+        const String formatted = mysqlFormatDoubleDigits(value, digits);
+        if mysqlParseDouble(formatted) == value { return formatted; }
+    }
+    return mysqlFormatDoubleDigits(value, 17);
+}
+
+/**
+ * Reinterprets the bits of an IEEE 754 double
+ */
+public f<double> mysqlDoubleFromBits(unsigned long bits) {
+    double value = 0.0;
+    unsafe {
+        unsigned long* target = cast<unsigned long*>(&value);
+        *target = bits;
+    }
+    return value;
+}
+
+/**
+ * Returns the bits of an IEEE 754 double
+ */
+public f<unsigned long> mysqlDoubleToBits(double value) {
+    unsigned long bits = 0l;
+    unsafe {
+        const unsigned long* source = cast<unsigned long*>(&value);
+        bits = *source;
+    }
+    return bits;
+}
+
+/**
+ * Converts the bits of an IEEE 754 single precision float to a double, which represents every float exactly
+ */
+public f<double> mysqlFloatBitsToDouble(unsigned int bits) {
+    const unsigned long sign = cast<unsigned long>(bits >> 31) << 63l;
+    int exponent = cast<int>((bits >> 23) & 0xFFu);
+    unsigned long mantissa = cast<unsigned long>(bits & 0x7FFFFFu);
+    if exponent == 0xFF { // Infinity or NaN
+        return mysqlDoubleFromBits(sign | (0x7FFl << 52l) | (mantissa << 29l));
+    }
+    if exponent == 0 {
+        if mantissa == 0l { return mysqlDoubleFromBits(sign); } // Zero
+        // Subnormal: normalize the mantissa
+        exponent = 1;
+        while (mantissa & 0x800000l) == 0l {
+            mantissa <<= 1l;
+            exponent--;
+        }
+        mantissa &= 0x7FFFFFl;
+    }
+    const unsigned long doubleExponent = cast<unsigned long>(exponent - 127 + 1023);
+    return mysqlDoubleFromBits(sign | (doubleExponent << 52l) | (mantissa << 29l));
+}
+
+/**
+ * Formats a single precision float (given as exact double) with the fewest significant digits, that identify it among
+ * all floats, e.g. 3.14 instead of 3.1400001049041748
+ */
+public f<String> mysqlFormatFloat(double value) {
+    if !mysqlIsFinite(value) || value == 0.0 { return mysqlFormatDouble(value); }
+    // Half the distance to the neighboring floats: floats have 24 significant bits
+    const unsigned long bits = mysqlDoubleToBits(value);
+    const int exponent = cast<int>((bits >> 52l) & 0x7FFl) - 1023;
+    const int ulpExponent = exponent - 23 < -149 ? -149 : exponent - 23;
+    const double halfUlp = mysqlDoubleFromBits(cast<unsigned long>(ulpExponent - 1 + 1023) << 52l);
+    for int digits = 1; digits < 9; digits++ {
+        const String formatted = mysqlFormatDoubleDigits(value, digits);
+        double difference = mysqlParseDouble(formatted) - value;
+        if difference < 0.0 { difference = -difference; }
+        if difference < halfUlp { return formatted; }
+    }
+    return mysqlFormatDoubleDigits(value, 9);
+}
+
+// ===== Placeholders =====
+
+/**
+ * Finds the `?` placeholders of a statement, skipping string literals, quoted identifiers and comments
+ *
+ * @param sql Statement
+ * @param noBackslashEscapes The server runs in the NO_BACKSLASH_ESCAPES SQL mode
+ * @return Offsets of the placeholders
+ */
+public f<Vector<unsigned long>> mysqlFindPlaceholders(const String& sql, bool noBackslashEscapes = false) {
+    Vector<unsigned long> positions = Vector<unsigned long>();
+    const unsigned long length = sql.getLength();
+    unsigned long i = 0l;
+    while i < length {
+        const char c = sql[i];
+        if c == '\'' || c == '"' || c == '`' {
+            // Quoted string or identifier, a doubled quote does not end it
+            i++;
+            while i < length {
+                const char d = sql[i];
+                if d == '\\' && c != '`' && !noBackslashEscapes {
+                    i += 2l;
+                    continue;
+                }
+                if d == c {
+                    if i + 1l < length && sql[i + 1l] == c {
+                        i += 2l;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            i++;
+        } else if c == '#' || (c == '-' && i + 2l < length && sql[i + 1l] == '-' && sql[i + 2l] <= ' ') ||
+                  (c == '-' && i + 2l == length && sql[i + 1l] == '-') {
+            // Comment until the end of the line
+            while i < length && sql[i] != '\n' {
+                i++;
+            }
+        } else if c == '/' && i + 1l < length && sql[i + 1l] == '*' {
+            // Block comment
+            i += 2l;
+            while i + 1l < length && !(sql[i] == '*' && sql[i + 1l] == '/') {
+                i++;
+            }
+            i += 2l;
+        } else {
+            if c == '?' { positions.pushBack(i); }
+            i++;
+        }
+    }
+    return positions;
+}
+
+/**
+ * Replaces the `?` placeholders of a statement with the given SQL literals, in order
+ *
+ * @param sql Statement
+ * @param literals SQL literals, one per placeholder
+ * @param noBackslashEscapes The server runs in the NO_BACKSLASH_ESCAPES SQL mode
+ * @return Statement with the literals, or an error if the number of placeholders and literals differs
+ */
+public f<Result<String>> mysqlSubstitutePlaceholders(const String& sql, const Vector<String>& literals,
+                                                   bool noBackslashEscapes = false) {
+    const Vector<unsigned long> positions = mysqlFindPlaceholders(sql, noBackslashEscapes);
+    if positions.getSize() != literals.getSize() {
+        return err<String>("The number of parameters does not match the number of ? placeholders of the statement");
+    }
+    if positions.isEmpty() { return ok(sql); }
+    String statement = String();
+    unsigned long start = 0l;
+    for unsigned long i = 0l; i < positions.getSize(); i++ {
+        const unsigned long position = positions.get(i);
+        if position > start { mysqlAppendBytes(statement, sql.getSubstring(start, cast<long>(position - start))); }
+        mysqlAppendBytes(statement, literals.get(i));
+        start = position + 1l;
+    }
+    if start < sql.getLength() { mysqlAppendBytes(statement, sql.getSubstring(start)); }
+    return ok(statement);
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlQuoteString() {
+    assert mysqlQuoteString(String("it's")) == "'it\\'s'";
+    assert mysqlQuoteString(String("a\\b\"c\nd\re")) == "'a\\\\b\\\"c\\nd\\re'";
+    String withZero = String("a");
+    withZero.append('\0');
+    withZero.append(cast<char>(0x1A));
+    assert mysqlQuoteString(withZero) == "'a\\0\\Z'";
+    assert mysqlQuoteString(String("it's a\\b"), true) == "'it''s a\\b'";
+    assert mysqlQuoteString(String()) == "''";
+    return true;
+}
+
+#[test]
+f<bool> testMysqlHexAndIdentifier() {
+    String data = String();
+    mysqlAppendByte(data, 0u);
+    mysqlAppendByte(data, 0xABu);
+    mysqlAppendByte(data, 0x7Fu);
+    assert mysqlHexLiteral(data) == "X'00AB7F'";
+    assert mysqlQuoteIdentifier(String("my`table")) == "`my``table`";
+    return true;
+}
+
+#[test]
+f<bool> testMysqlFormatNumbers() {
+    assert mysqlFormatDouble(0.1) == "0.1";
+    assert mysqlFormatDouble(1.0) == "1";
+    assert mysqlFormatDouble(-2.5) == "-2.5";
+    assert mysqlFormatDouble(123456789.125) == "123456789.125";
+    assert mysqlFormatDouble(1.0 / 3.0) == "0.3333333333333333";
+    assert mysqlFormatDouble(1.0e300) == "1e+300";
+    // 3.14 as float is 3.1400001049041748046875
+    assert mysqlFormatFloat(mysqlFloatBitsToDouble(0x4048F5C3u)) == "3.14";
+    assert mysqlFloatBitsToDouble(0x3F800000u) == 1.0;
+    assert mysqlFloatBitsToDouble(0xC0000000u) == -2.0;
+    assert mysqlFloatBitsToDouble(0x00000001u) > 0.0; // Smallest subnormal
+    assert mysqlFormatFloat(mysqlFloatBitsToDouble(0x3DCCCCCDu)) == "0.1";
+    assert mysqlDoubleFromBits(mysqlDoubleToBits(42.5)) == 42.5;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlPlaceholders() {
+    const Vector<unsigned long> positions = mysqlFindPlaceholders(String("SELECT ?, '?', \"?\", `?`, 'it''s ?', 'a\\'?' -- ?\n, ? # ?\n /* ? */ ?"));
+    assert positions.getSize() == 3l;
+    assert positions.get(0l) == 7l;
+    // Without backslash escapes, the backslash does not escape the quote
+    assert mysqlFindPlaceholders(String("SELECT 'a\\', ?"), true).getSize() == 1l;
+    assert mysqlFindPlaceholders(String("SELECT 'a\\', ?"), false).getSize() == 0l;
+    assert mysqlFindPlaceholders(String("SELECT 5-?--?")).getSize() == 2l;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlSubstitute() {
+    Vector<String> literals = Vector<String>();
+    literals.pushBack(String("1"));
+    literals.pushBack(mysqlQuoteString(String("x?")));
+    Result<String> statement = mysqlSubstitutePlaceholders(String("SELECT * FROM t WHERE a = ? AND b = ?"), literals);
+    assert statement.isOk();
+    assert statement.unwrap() == "SELECT * FROM t WHERE a = 1 AND b = 'x?'";
+    Vector<String> tooFew = Vector<String>();
+    assert mysqlSubstitutePlaceholders(String("SELECT ?"), tooFew).isErr();
+    Result<String> noPlaceholders = mysqlSubstitutePlaceholders(String("SELECT 1"), tooFew);
+    assert noPlaceholders.unwrap() == "SELECT 1";
+    return true;
+}

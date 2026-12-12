@@ -1,0 +1,2229 @@
+// Std imports
+import "std/bindings/openssl/openssl";
+import "std/data/vector";
+import "std/io/file";
+import "std/iterator/array-iterator";
+import "std/net/socket";
+import "std/net/tls";
+import "std/os/mutex";
+import "std/time/time";
+
+// Own imports
+import "src/auth";
+import "src/errors";
+import "src/protocol";
+import "src/sql";
+import "src/types";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Client for MySQL (and MariaDB) servers, written in Spice: it speaks the client/server protocol over TCP itself, so it
+// needs no client library. Supported are TLS, the authentication methods caching_sha2_password (the default since
+// MySQL 8), mysql_native_password and sha256_password, queries with client-side parameter substitution (text protocol),
+// server-side prepared statements (binary protocol), multiple statements and results, transactions and a connection
+// pool.
+//
+// Every method, that talks to the server, returns a Result. On failure, the code of its Error is the MySQL error number
+// (e.g. 1062 for a duplicate key) or one of the client error codes CR_* (from 2000 on), and its message is a short
+// static description. The full message of the server and the SQL state are in `MysqlConnection.lastError` until the
+// next call.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== External functions =====
+ext f<long> strtoll(string /*text*/, char** /*end*/, int /*base*/);
+ext f<unsigned long> strtoull(string /*text*/, char** /*end*/, int /*base*/);
+
+// Generic type of the internal error helpers
+type T dyn;
+
+// ===== Constants =====
+public const unsigned short MYSQL_DEFAULT_PORT = 3306s;
+
+// Collations for MysqlOptions.collation, which also select the character set of the connection
+public const unsigned int MYSQL_COLLATION_UTF8MB4_GENERAL_CI = 45u;
+public const unsigned int MYSQL_COLLATION_UTF8MB4_UNICODE_CI = 224u;
+public const unsigned int MYSQL_COLLATION_UTF8MB4_0900_AI_CI = 255u;
+public const unsigned int MYSQL_COLLATION_BINARY = 63u;
+
+// Column types (MysqlColumn.columnType)
+public const unsigned int MYSQL_TYPE_DECIMAL = 0u;
+public const unsigned int MYSQL_TYPE_TINY = 1u;
+public const unsigned int MYSQL_TYPE_SHORT = 2u;
+public const unsigned int MYSQL_TYPE_LONG = 3u;
+public const unsigned int MYSQL_TYPE_FLOAT = 4u;
+public const unsigned int MYSQL_TYPE_DOUBLE = 5u;
+public const unsigned int MYSQL_TYPE_NULL = 6u;
+public const unsigned int MYSQL_TYPE_TIMESTAMP = 7u;
+public const unsigned int MYSQL_TYPE_LONGLONG = 8u;
+public const unsigned int MYSQL_TYPE_INT24 = 9u;
+public const unsigned int MYSQL_TYPE_DATE = 10u;
+public const unsigned int MYSQL_TYPE_TIME = 11u;
+public const unsigned int MYSQL_TYPE_DATETIME = 12u;
+public const unsigned int MYSQL_TYPE_YEAR = 13u;
+public const unsigned int MYSQL_TYPE_VARCHAR = 15u;
+public const unsigned int MYSQL_TYPE_BIT = 16u;
+public const unsigned int MYSQL_TYPE_VECTOR = 242u;
+public const unsigned int MYSQL_TYPE_JSON = 245u;
+public const unsigned int MYSQL_TYPE_NEWDECIMAL = 246u;
+public const unsigned int MYSQL_TYPE_ENUM = 247u;
+public const unsigned int MYSQL_TYPE_SET = 248u;
+public const unsigned int MYSQL_TYPE_TINY_BLOB = 249u;
+public const unsigned int MYSQL_TYPE_MEDIUM_BLOB = 250u;
+public const unsigned int MYSQL_TYPE_LONG_BLOB = 251u;
+public const unsigned int MYSQL_TYPE_BLOB = 252u;
+public const unsigned int MYSQL_TYPE_VAR_STRING = 253u;
+public const unsigned int MYSQL_TYPE_STRING = 254u;
+public const unsigned int MYSQL_TYPE_GEOMETRY = 255u;
+
+// Column flags (MysqlColumn.flags)
+public const unsigned int MYSQL_NOT_NULL_FLAG = 0x1u;
+public const unsigned int MYSQL_PRI_KEY_FLAG = 0x2u;
+public const unsigned int MYSQL_UNIQUE_KEY_FLAG = 0x4u;
+public const unsigned int MYSQL_MULTIPLE_KEY_FLAG = 0x8u;
+public const unsigned int MYSQL_BLOB_FLAG = 0x10u;
+public const unsigned int MYSQL_UNSIGNED_FLAG = 0x20u;
+public const unsigned int MYSQL_BINARY_FLAG = 0x80u;
+public const unsigned int MYSQL_AUTO_INCREMENT_FLAG = 0x200u;
+
+// Client error codes (the server's error numbers are below 2000)
+public const unsigned int CR_UNKNOWN_ERROR = 2000u;
+public const unsigned int CR_CONN_HOST_ERROR = 2003u;
+public const unsigned int CR_SERVER_GONE_ERROR = 2006u;
+public const unsigned int CR_SERVER_LOST = 2013u;
+public const unsigned int CR_COMMANDS_OUT_OF_SYNC = 2014u;
+public const unsigned int CR_SSL_CONNECTION_ERROR = 2026u;
+public const unsigned int CR_MALFORMED_PACKET = 2027u;
+public const unsigned int CR_PARAMS_NOT_BOUND = 2031u;
+public const unsigned int CR_AUTH_PLUGIN_CANNOT_LOAD = 2059u;
+public const unsigned int CR_AUTH_PLUGIN_ERR = 2061u;
+
+// Static messages of the errors, that the methods return (the details are in MysqlConnection.lastError)
+const string MSG_SERVER_ERROR = "The MySQL server returned an error";
+const string MSG_CONNECTION_LOST = "Lost the connection to the MySQL server";
+const string MSG_NOT_CONNECTED = "Not connected to a MySQL server";
+const string MSG_MALFORMED = "The MySQL server sent a malformed packet";
+const string MSG_CONNECT = "Could not connect to the MySQL server";
+const string MSG_TLS = "Could not establish a TLS connection to the MySQL server";
+const string MSG_AUTH = "Authentication at the MySQL server failed";
+const string MSG_PARAMS = "The parameters do not match the statement";
+
+const unsigned long READ_CHUNK_SIZE = 16384l;
+const unsigned long MAX_SAFE_JSON_INTEGER = 9007199254740991l; // 2^53 - 1, the largest integer a JavaScript number holds
+
+// ===== Options =====
+
+/**
+ * TLS modes, with the same meaning as the --ssl-mode option of the mysql command line client
+ */
+public type MysqlSslMode enum {
+    DISABLED = 0,       // Plain TCP
+    PREFERRED = 1,      // TLS if the server supports it, without verifying the certificate (default)
+    REQUIRED = 2,       // TLS, without verifying the certificate
+    VERIFY_CA = 3,      // TLS, with a certificate signed by a trusted CA
+    VERIFY_IDENTITY = 4 // TLS, with a certificate signed by a trusted CA and issued for the host name
+}
+
+/**
+ * Connection options
+ */
+public type MysqlOptions struct {
+    public String host                    // Host name or IP address of the server (default "127.0.0.1")
+    public unsigned short port            // TCP port of the server (default 3306)
+    public String user                    // User name
+    public String password                // Password
+    public String database                // Default database, "" for none
+    public unsigned int collation         // Collation and character set of the connection (default utf8mb4_general_ci)
+    public MysqlSslMode sslMode           // TLS mode (default PREFERRED)
+    public String sslCaFile               // PEM file of trusted CAs for VERIFY_CA/VERIFY_IDENTITY, "" for the system store
+    public bool allowPublicKeyRetrieval   // Allow requesting the RSA public key of the server for the password exchange
+                                          // of caching_sha2_password and sha256_password without TLS (default false)
+    public String serverPublicKey         // RSA public key of the server (PEM), so it does not need to be requested
+    public bool multipleStatements        // Allow several statements, separated by semicolons, in one query
+    public bool foundRows                 // Affected rows of an UPDATE are the matched rows instead of the changed ones
+    public unsigned long timeoutMillis    // Limit for every read and write on the connection, 0 for none (default)
+    public Vector<String> initCommands    // Statements, that run on every new connection (e.g. "SET time_zone = '+00:00'")
+}
+
+public p MysqlOptions.ctor() {
+    this.host = String("127.0.0.1");
+    this.port = MYSQL_DEFAULT_PORT;
+    this.user = String();
+    this.password = String();
+    this.database = String();
+    this.collation = MYSQL_COLLATION_UTF8MB4_GENERAL_CI;
+    this.sslMode = MysqlSslMode::PREFERRED;
+    this.sslCaFile = String();
+    this.allowPublicKeyRetrieval = false;
+    this.serverPublicKey = String();
+    this.multipleStatements = false;
+    this.foundRows = false;
+    this.timeoutMillis = 0l;
+    this.initCommands = Vector<String>();
+}
+
+public p MysqlOptions.ctor(string host, string user, string password, string database = "") {
+    this.ctor();
+    this.host = String(host);
+    this.user = String(user);
+    this.password = String(password);
+    this.database = String(database);
+}
+
+/**
+ * Adds a statement, that runs on every new connection
+ */
+public p MysqlOptions.addInitCommand(string sql) {
+    this.initCommands.pushBack(String(sql));
+}
+
+// ===== Errors =====
+
+/**
+ * Details of the last failed call
+ */
+public type MysqlError struct {
+    public unsigned int code // MySQL error number or client error code (CR_*), 0 if the call succeeded
+    public String sqlState   // SQL state, e.g. "23000", "HY000" for client errors
+    public String message    // Message of the server, or a description of the client error
+}
+
+/**
+ * Resets the error to the state of a successful call
+ */
+public p MysqlError.clear() {
+    this.code = 0u;
+    this.sqlState = String();
+    this.message = String();
+}
+
+/**
+ * Checks if the last call failed
+ */
+public inline const f<bool> MysqlError.isSet() {
+    return this.code != 0u;
+}
+
+/**
+ * Symbolic name of the error code, e.g. "ER_DUP_ENTRY", or "" if it is not known to this client
+ */
+public f<string> MysqlError.getName() {
+    return mysqlErrorNameOf(this.code);
+}
+
+/**
+ * Symbolic name of a MySQL error code, e.g. "ER_DUP_ENTRY" for 1062, or "" if it is not known to this client
+ */
+public f<string> getMysqlErrorName(unsigned int code) {
+    return mysqlErrorNameOf(code);
+}
+
+// ===== Results =====
+
+/**
+ * Description of a column of a result set
+ */
+public type MysqlColumn struct {
+    public String schema       // Database
+    public String table        // Table alias
+    public String orgTable     // Table
+    public String name         // Column alias, the name to look up values with
+    public String orgName      // Column
+    public unsigned int collation
+    public unsigned long length
+    public unsigned int columnType // One of MYSQL_TYPE_*
+    public unsigned int flags      // MYSQL_*_FLAG
+    public unsigned int decimals
+}
+
+/**
+ * Integer columns (TINYINT to BIGINT, YEAR)
+ */
+public inline const f<bool> MysqlColumn.isInteger() {
+    return mysqlIsIntegerType(this.columnType);
+}
+
+/**
+ * Numeric columns (integers, DECIMAL, FLOAT and DOUBLE)
+ */
+public inline const f<bool> MysqlColumn.isNumeric() {
+    return mysqlIsNumericType(this.columnType);
+}
+
+/**
+ * Date and time columns (DATE, DATETIME, TIMESTAMP, TIME)
+ */
+public inline const f<bool> MysqlColumn.isTemporal() {
+    return mysqlIsTemporalType(this.columnType);
+}
+
+public inline const f<bool> MysqlColumn.isUnsigned() {
+    return (this.flags & MYSQL_UNSIGNED_FLAG) != 0u;
+}
+
+/**
+ * Binary strings (BINARY, VARBINARY, BLOB), which hold bytes instead of text
+ */
+public inline const f<bool> MysqlColumn.isBinary() {
+    return this.collation == MYSQL_COLLATION_BINARY && !this.isNumeric() && !this.isTemporal() &&
+           this.columnType != MYSQL_TYPE_NULL && this.columnType != MYSQL_TYPE_JSON;
+}
+
+/**
+ * A single value of a result set. All values are kept as text, in the format of the text protocol of MySQL, e.g.
+ * "42", "3.14", "2026-12-12 08:05:09" (also for results of prepared statements, which are converted).
+ */
+public type MysqlValue struct {
+    public bool isNull
+    public String text // Value as text, or the raw bytes of a binary column; empty for NULL
+}
+
+/**
+ * The value as String, "" for NULL
+ */
+public inline const f<String> MysqlValue.getString() {
+    return this.text;
+}
+
+/**
+ * The value as signed integer, 0 for NULL or if it is no number
+ */
+public const f<long> MysqlValue.getLong() {
+    if this.isNull || this.text.isEmpty() { return 0l; }
+    long value = 0l;
+    unsafe {
+        value = strtoll(this.text.getRaw(), nil<char**>, 10);
+    }
+    return value;
+}
+
+/**
+ * The value as unsigned integer, 0 for NULL or if it is no number
+ */
+public const f<unsigned long> MysqlValue.getUnsignedLong() {
+    if this.isNull || this.text.isEmpty() || this.text[0l] == '-' { return 0l; }
+    unsigned long value = 0l;
+    unsafe {
+        value = strtoull(this.text.getRaw(), nil<char**>, 10);
+    }
+    return value;
+}
+
+/**
+ * The value as floating point number, 0.0 for NULL or if it is no number
+ */
+public const f<double> MysqlValue.getDouble() {
+    if this.isNull || this.text.isEmpty() { return 0.0; }
+    return mysqlParseDouble(this.text);
+}
+
+/**
+ * The value as boolean: false for NULL, "" and numbers equal to 0, true otherwise (e.g. for TINYINT(1) and BOOL columns)
+ */
+public const f<bool> MysqlValue.getBool() {
+    if this.isNull || this.text.isEmpty() { return false; }
+    // Texts, that are no numbers, are true
+    for unsigned long i = 0l; i < this.text.getLength(); i++ {
+        const char c = this.text[i];
+        if (c < '0' || c > '9') && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E' { return true; }
+    }
+    return this.getDouble() != 0.0;
+}
+
+/**
+ * The result of a statement: either a result set (columns and rows), or the counts of a statement, that returns no
+ * rows (affected rows, insert id).
+ */
+public type MysqlResult struct {
+    public bool hasResultSet                 // The statement returned rows (SELECT, SHOW, ...), even if there are none
+    public Vector<MysqlColumn> columns
+    public Vector<Vector<MysqlValue>> rows
+    public unsigned long affectedRows        // Rows changed (or matched, see MysqlOptions.foundRows) by the statement
+    public unsigned long insertId            // Value of the AUTO_INCREMENT column of the last inserted row
+    public unsigned int warnings             // Number of warnings, see SHOW WARNINGS
+    public unsigned int statusFlags          // Status flags of the server after the statement
+    public String info                       // Human readable information of the server, e.g. "Rows matched: 1 ..."
+}
+
+public inline const f<unsigned long> MysqlResult.getRowCount() {
+    return this.rows.getSize();
+}
+
+public inline const f<unsigned long> MysqlResult.getColumnCount() {
+    return this.columns.getSize();
+}
+
+/**
+ * Index of the column with the given name, or -1 if there is none
+ */
+public const f<long> MysqlResult.getColumnIndex(string name) {
+    for unsigned long i = 0l; i < this.columns.getSize(); i++ {
+        const MysqlColumn& column = this.columns.get(i);
+        if column.name == name { return cast<long>(i); }
+    }
+    return -1l;
+}
+
+/**
+ * Value of a row and column. Panics if the row or column is out of bounds.
+ */
+public const f<const MysqlValue&> MysqlResult.getValue(unsigned long row, unsigned long column) {
+    const Vector<MysqlValue>& values = this.rows.get(row);
+    return values.get(column);
+}
+
+/**
+ * Value of a row and the column with the given name. Panics if the row is out of bounds or there is no such column.
+ */
+public const f<const MysqlValue&> MysqlResult.getValue(unsigned long row, string column) {
+    const long index = this.getColumnIndex(column);
+    if index < 0l { panic(Error("The result has no column with this name")); }
+    return this.getValue(row, cast<unsigned long>(index));
+}
+
+public const f<bool> MysqlResult.isNull(unsigned long row, unsigned long column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.isNull;
+}
+
+public const f<bool> MysqlResult.isNull(unsigned long row, string column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.isNull;
+}
+
+public const f<String> MysqlResult.getString(unsigned long row, unsigned long column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.text;
+}
+
+public const f<String> MysqlResult.getString(unsigned long row, string column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.text;
+}
+
+public const f<long> MysqlResult.getLong(unsigned long row, unsigned long column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getLong();
+}
+
+public const f<long> MysqlResult.getLong(unsigned long row, string column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getLong();
+}
+
+public const f<double> MysqlResult.getDouble(unsigned long row, unsigned long column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getDouble();
+}
+
+public const f<double> MysqlResult.getDouble(unsigned long row, string column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getDouble();
+}
+
+public const f<bool> MysqlResult.getBool(unsigned long row, unsigned long column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getBool();
+}
+
+public const f<bool> MysqlResult.getBool(unsigned long row, string column) {
+    const MysqlValue& value = this.getValue(row, column);
+    return value.getBool();
+}
+
+/**
+ * Appends a value as JSON string literal. Bytes from 0x80 on are copied, so valid UTF-8 stays valid.
+ */
+p appendJsonString(String& json, const String& value) {
+    const string hexDigits = "0123456789abcdef";
+    json.append('"');
+    for unsigned long i = 0l; i < value.getLength(); i++ {
+        const char c = value[i];
+        const unsigned int code = mysqlByteAt(value, i);
+        if c == '"' {
+            json.append("\\\"");
+        } else if c == '\\' {
+            json.append("\\\\");
+        } else if c == '\n' {
+            json.append("\\n");
+        } else if c == '\r' {
+            json.append("\\r");
+        } else if c == '\t' {
+            json.append("\\t");
+        } else if code < 0x20u {
+            json.append("\\u00");
+            json.append(hexDigits[code >> 4]);
+            json.append(hexDigits[code & 0xFu]);
+        } else {
+            json.append(c);
+        }
+    }
+    json.append('"');
+}
+
+/**
+ * Checks if a text is an integer, that a JavaScript number holds exactly
+ */
+f<bool> isSafeJsonInteger(const String& text) {
+    if text.isEmpty() { return false; }
+    const bool negative = text[0l] == '-';
+    const unsigned long start = negative ? 1l : 0l;
+    if text.getLength() == start || text.getLength() - start > 16l { return false; }
+    unsigned long value = 0l;
+    for unsigned long i = start; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c < '0' || c > '9' { return false; }
+        value = value * 10l + cast<unsigned long>(cast<unsigned int>(c) - cast<unsigned int>('0'));
+    }
+    return value <= MAX_SAFE_JSON_INTEGER;
+}
+
+/**
+ * Appends a value as JSON, typed by its column
+ */
+p appendJsonValue(String& json, const MysqlColumn& column, const MysqlValue& value) {
+    if value.isNull {
+        json.append("null");
+    } else if column.isInteger() {
+        // Integers beyond 2^53 would lose precision as JavaScript numbers, so they are strings
+        if isSafeJsonInteger(value.text) { mysqlAppendBytes(json, value.text); } else { appendJsonString(json, value.text); }
+    } else if column.isNumeric() || column.columnType == MYSQL_TYPE_JSON {
+        mysqlAppendBytes(json, value.text);
+    } else if column.columnType == MYSQL_TYPE_BIT && value.text.getLength() <= 6l {
+        unsigned long bits = 0l;
+        for unsigned long i = 0l; i < value.text.getLength(); i++ {
+            bits = (bits << 8l) | cast<unsigned long>(mysqlByteAt(value.text, i));
+        }
+        json.append(mysqlFormatUnsigned(bits).getRaw());
+    } else {
+        appendJsonString(json, value.text);
+    }
+}
+
+/**
+ * A row as JSON object, with the column names as keys. Integers, decimals and floating point numbers are JSON numbers
+ * (integers beyond 2^53 strings), JSON columns are embedded, BIT columns of up to 48 bits are numbers, NULL is null
+ * and everything else (strings, dates and times as in the text protocol, binary data) is a string. These are the
+ * conventions of the Node.js driver mysql2 with the options dateStrings, decimalNumbers and supportBigNumbers.
+ */
+public const f<String> MysqlResult.rowToJson(unsigned long row) {
+    String json = String("{");
+    const Vector<MysqlValue>& values = this.rows.get(row);
+    for unsigned long i = 0l; i < this.columns.getSize(); i++ {
+        if i > 0l { json.append(','); }
+        const MysqlColumn& column = this.columns.get(i);
+        appendJsonString(json, column.name);
+        json.append(':');
+        appendJsonValue(json, column, values.get(i));
+    }
+    json.append('}');
+    return json;
+}
+
+/**
+ * All rows as JSON array of objects, see `rowToJson`
+ */
+public const f<String> MysqlResult.toJson() {
+    String json = String("[");
+    for unsigned long i = 0l; i < this.rows.getSize(); i++ {
+        if i > 0l { json.append(','); }
+        const String row = this.rowToJson(i);
+        mysqlAppendBytes(json, row);
+    }
+    json.append(']');
+    return json;
+}
+
+// ===== Parameters =====
+
+/**
+ * Kinds of parameter values
+ */
+public type MysqlParamKind enum {
+    NULL = 0,
+    INTEGER = 1,
+    UNSIGNED = 2,
+    DOUBLE = 3,
+    TEXT = 4,
+    BLOB = 5
+}
+
+/**
+ * A value for a `?` placeholder of a statement
+ */
+public type MysqlParam struct {
+    public MysqlParamKind kind
+    public long intValue        // INTEGER, UNSIGNED (bits of the unsigned value)
+    public double doubleValue   // DOUBLE
+    public String text          // TEXT, BLOB
+}
+
+/**
+ * NULL
+ */
+public p MysqlParam.ctor() {
+    this.kind = MysqlParamKind::NULL;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = String();
+}
+
+public p MysqlParam.ctor(int value) {
+    this.ctor(cast<long>(value));
+}
+
+public p MysqlParam.ctor(long value) {
+    this.kind = MysqlParamKind::INTEGER;
+    this.intValue = value;
+    this.doubleValue = 0.0;
+    this.text = String();
+}
+
+
+/**
+ * A boolean, as 1 or 0
+ */
+public p MysqlParam.ctor(bool value) {
+    this.ctor(value ? 1l : 0l);
+}
+
+public p MysqlParam.ctor(double value) {
+    this.kind = MysqlParamKind::DOUBLE;
+    this.intValue = 0l;
+    this.doubleValue = value;
+    this.text = String();
+}
+
+public p MysqlParam.ctor(string value) {
+    this.kind = MysqlParamKind::TEXT;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = String(value);
+}
+
+public p MysqlParam.ctor(const String& value) {
+    this.kind = MysqlParamKind::TEXT;
+    this.intValue = 0l;
+    this.doubleValue = 0.0;
+    this.text = value;
+}
+
+/**
+ * A NULL parameter
+ */
+public f<MysqlParam> mysqlNull() {
+    return MysqlParam();
+}
+
+/**
+ * An unsigned integer parameter (for BIGINT UNSIGNED values beyond the range of long)
+ */
+public f<MysqlParam> mysqlUnsigned(unsigned long value) {
+    MysqlParam param = MysqlParam(cast<long>(value));
+    param.kind = MysqlParamKind::UNSIGNED;
+    return param;
+}
+
+/**
+ * A parameter with binary data (for BLOB and VARBINARY columns)
+ */
+public f<MysqlParam> mysqlBlob(const String& data) {
+    MysqlParam param = MysqlParam(data);
+    param.kind = MysqlParamKind::BLOB;
+    return param;
+}
+
+/**
+ * The parameter as SQL literal
+ */
+f<Result<String>> MysqlParam.toSqlLiteral(bool noBackslashEscapes) {
+    switch this.kind {
+        case MysqlParamKind::NULL: { return ok(String("NULL")); }
+        case MysqlParamKind::INTEGER: { return ok(mysqlFormatSigned(this.intValue)); }
+        case MysqlParamKind::UNSIGNED: { return ok(mysqlFormatUnsigned(cast<unsigned long>(this.intValue))); }
+        case MysqlParamKind::DOUBLE: {
+            if !mysqlIsFinite(this.doubleValue) { return err<String>(cast<int>(CR_PARAMS_NOT_BOUND), "Infinity and NaN cannot be stored in MySQL"); }
+            return ok(mysqlFormatDouble(this.doubleValue));
+        }
+        case MysqlParamKind::BLOB: { return ok(mysqlHexLiteral(this.text)); }
+        default: { return ok(mysqlQuoteString(this.text, noBackslashEscapes)); }
+    }
+}
+
+/**
+ * Quotes a string as SQL string literal, for servers with backslash escapes (the default SQL mode). Prefer the
+ * parameters of the query methods, or `MysqlConnection.quote`, which knows the SQL mode of the server.
+ */
+public f<String> mysqlQuote(const String& value) {
+    return mysqlQuoteString(value, false);
+}
+
+/**
+ * Quotes an identifier (e.g. a table or column name) with backticks, for names that cannot be parameters
+ */
+public f<String> mysqlQuoteName(const String& name) {
+    return mysqlQuoteIdentifier(name);
+}
+
+/**
+ * Replaces the `?` placeholders of a statement with the parameters as SQL literals (client-side parameter binding).
+ * Placeholders in string literals, quoted identifiers and comments are left alone.
+ *
+ * @param sql Statement
+ * @param params One parameter per placeholder
+ * @param noBackslashEscapes The server runs in the NO_BACKSLASH_ESCAPES SQL mode
+ * @return The statement with the parameters, or an error if the number of parameters does not match
+ */
+public f<Result<String>> mysqlFormat(const String& sql, const Vector<MysqlParam>& params, bool noBackslashEscapes = false) {
+    Vector<String> literals = Vector<String>();
+    for unsigned long i = 0l; i < params.getSize(); i++ {
+        MysqlParam param = params.get(i);
+        Result<String> literalResult = param.toSqlLiteral(noBackslashEscapes);
+        if literalResult.isErr() { return err<String>(literalResult.getErr()); }
+        const String literal = literalResult.unwrap();
+        literals.pushBack(literal);
+    }
+    Result<String> statement = mysqlSubstitutePlaceholders(sql, literals, noBackslashEscapes);
+    if statement.isErr() { return err<String>(cast<int>(CR_PARAMS_NOT_BOUND), MSG_PARAMS); }
+    return statement;
+}
+
+// ===== Prepared statements =====
+
+/**
+ * A server-side prepared statement, see `MysqlConnection.prepare`
+ */
+public type MysqlStatement struct {
+    public unsigned long id
+    public String sql
+    public unsigned int paramCount
+    public Vector<MysqlColumn> columns // Columns of the result set, empty if the statement returns no rows
+}
+
+// ===== Transport =====
+
+/**
+ * The byte stream to the server: a TCP socket, optionally with TLS on top
+ */
+type MysqlTransport struct {
+    Socket sock
+    Ssl ssl
+    SslCtx sslCtx
+    bool open
+}
+
+p MysqlTransport.ctor() {
+    this.sock = Socket{};
+    this.ssl = nil<Ssl>;
+    this.sslCtx = nil<SslCtx>;
+    this.open = false;
+}
+
+f<long> MysqlTransport.read(byte* buffer, long size) {
+    if this.ssl != nil<Ssl> { return sslRead(this.ssl, buffer, size); }
+    return this.sock.read(buffer, size);
+}
+
+f<bool> MysqlTransport.writeAll(byte* content, unsigned long size) {
+    if this.ssl == nil<Ssl> { return this.sock.writeAll(content, size); }
+    unsigned long written = 0l;
+    while written < size {
+        long count = 0l;
+        unsafe {
+            count = sslWrite(this.ssl, content + written, cast<long>(size - written));
+        }
+        if count <= 0l { return false; }
+        written += cast<unsigned long>(count);
+    }
+    return true;
+}
+
+p MysqlTransport.close() {
+    if this.ssl != nil<Ssl> {
+        sslShutdown(this.ssl);
+        sslFree(this.ssl);
+        this.ssl = nil<Ssl>;
+    }
+    if this.sslCtx != nil<SslCtx> {
+        sslCtxFree(this.sslCtx);
+        this.sslCtx = nil<SslCtx>;
+    }
+    if this.open {
+        const bool _ = this.sock.close();
+        this.open = false;
+    }
+}
+
+// ===== Connection =====
+
+/**
+ * A connection to a MySQL server. Connect it with `connect` and close it with `close` when done; it is not closed
+ * automatically. A connection must only be used by one thread at a time (use a `MysqlPool` to share connections).
+ */
+public type MysqlConnection struct {
+    public MysqlError lastError       // Details of the last failed call
+    public String serverVersion       // Version of the server, e.g. "8.4.3" or "11.4.2-MariaDB"
+    public unsigned long connectionId // Id of the connection on the server (for KILL)
+    public String authPlugin          // Authentication method, that was used
+    public unsigned long capabilities // Capabilities, that client and server agreed on
+    public unsigned int statusFlags   // Status flags of the server after the last statement
+    public bool secure                // The connection uses TLS
+    public long lastUsedMillis        // Time of the last call, in milliseconds since the epoch
+    MysqlTransport transport
+    String readBuffer
+    unsigned long readPos
+    unsigned int sequenceId
+    bool broken
+    MysqlOptions options
+}
+
+public p MysqlConnection.ctor() {
+    this.lastError = MysqlError{};
+    this.lastError.clear();
+    this.serverVersion = String();
+    this.connectionId = 0l;
+    this.authPlugin = String();
+    this.capabilities = 0l;
+    this.statusFlags = 0u;
+    this.secure = false;
+    this.lastUsedMillis = 0l;
+    this.transport = MysqlTransport();
+    this.readBuffer = String();
+    this.readPos = 0l;
+    this.sequenceId = 0u;
+    this.broken = false;
+    this.options = MysqlOptions();
+}
+
+/**
+ * Checks if the connection is open and usable
+ */
+public inline const f<bool> MysqlConnection.isConnected() {
+    return this.transport.open && !this.broken;
+}
+
+/**
+ * Checks if a transaction is open (after START TRANSACTION or BEGIN, until COMMIT or ROLLBACK)
+ */
+public inline const f<bool> MysqlConnection.isInTransaction() {
+    return (this.statusFlags & SERVER_STATUS_IN_TRANS) != 0u;
+}
+
+/**
+ * Checks if the server runs in the NO_BACKSLASH_ESCAPES SQL mode, which changes how string literals are quoted
+ */
+public inline const f<bool> MysqlConnection.hasNoBackslashEscapes() {
+    return (this.statusFlags & SERVER_STATUS_NO_BACKSLASH_ESCAPES) != 0u;
+}
+
+/**
+ * Records an error in lastError and returns it as Result
+ */
+f<Result<T>> MysqlConnection.fail<T>(unsigned int code, string sqlState, string message, string staticMessage) {
+    this.lastError.code = code;
+    this.lastError.sqlState = String(sqlState);
+    this.lastError.message = String(message);
+    return err<T>(cast<int>(code), staticMessage);
+}
+
+/**
+ * Marks the connection as lost after a failed read or write
+ */
+f<Result<T>> MysqlConnection.lost<T>(string message) {
+    this.broken = true;
+    this.transport.close();
+    return this.fail<T>(CR_SERVER_LOST, "HY000", message, MSG_CONNECTION_LOST);
+}
+
+/**
+ * Records a malformed packet, after which the connection is no longer usable
+ */
+f<Result<T>> MysqlConnection.malformed<T>(string message) {
+    this.broken = true;
+    this.transport.close();
+    return this.fail<T>(CR_MALFORMED_PACKET, "HY000", message, MSG_MALFORMED);
+}
+
+/**
+ * Records the error of an ERR packet
+ */
+f<Result<T>> MysqlConnection.serverError<T>(const String& packet) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    reader.skip(1l); // 0xFF
+    this.lastError.code = reader.u16();
+    this.lastError.sqlState = String("HY000");
+    if reader.peek() == cast<unsigned int>('#') {
+        reader.skip(1l);
+        this.lastError.sqlState = reader.fixedString(5l);
+    }
+    this.lastError.message = reader.restString();
+    return err<T>(cast<int>(this.lastError.code), MSG_SERVER_ERROR);
+}
+
+/**
+ * Makes sure, that at least `count` unread bytes are in the read buffer
+ */
+f<bool> MysqlConnection.fill(unsigned long count) {
+    while this.readBuffer.getLength() - this.readPos < count {
+        // Drop the consumed part, before the buffer grows
+        if this.readPos > 0l {
+            this.readBuffer = this.readBuffer.getSubstring(this.readPos);
+            this.readPos = 0l;
+        }
+        byte[16384] chunk;
+        long bytesRead = 0l;
+        unsafe {
+            bytesRead = this.transport.read(cast<byte*>(&chunk), cast<long>(READ_CHUNK_SIZE));
+            if bytesRead > 0l {
+                this.readBuffer.append(cast<string>(&chunk), cast<unsigned long>(bytesRead));
+            }
+        }
+        if bytesRead <= 0l { return false; }
+    }
+    return true;
+}
+
+/**
+ * Reads the next packet and returns its payload. Payloads of 16 MiB and more, which come in several packets, are joined.
+ */
+f<Result<String>> MysqlConnection.readPacket() {
+    if !this.transport.open { return this.fail<String>(CR_SERVER_GONE_ERROR, "HY000", MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    String payload = String();
+    bool more = true;
+    while more {
+        if !this.fill(4l) { return this.lost<String>("The server closed the connection or did not answer in time"); }
+        const unsigned long length = cast<unsigned long>(mysqlByteAt(this.readBuffer, this.readPos)) |
+                                     (cast<unsigned long>(mysqlByteAt(this.readBuffer, this.readPos + 1l)) << 8l) |
+                                     (cast<unsigned long>(mysqlByteAt(this.readBuffer, this.readPos + 2l)) << 16l);
+        const unsigned int sequence = mysqlByteAt(this.readBuffer, this.readPos + 3l);
+        this.readPos += 4l;
+        if sequence != this.sequenceId {
+            return this.malformed<String>("Packets out of order");
+        }
+        this.sequenceId = (sequence + 1u) & 0xFFu;
+        if !this.fill(length) { return this.lost<String>("The server closed the connection in the middle of a packet"); }
+        if length > 0l {
+            const String part = this.readBuffer.getSubstring(this.readPos, cast<long>(length));
+            mysqlAppendBytes(payload, part);
+        }
+        this.readPos += length;
+        more = length == MAX_PACKET_PAYLOAD;
+    }
+    return ok(payload);
+}
+
+/**
+ * Sends a payload as one or more packets, with the next sequence ids
+ */
+f<Result<bool>> MysqlConnection.writePacket(const String& payload) {
+    if !this.transport.open { return this.fail<bool>(CR_SERVER_GONE_ERROR, "HY000", MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    String data = String();
+    unsigned long offset = 0l;
+    bool more = true;
+    while more {
+        const unsigned long remaining = payload.getLength() - offset;
+        const unsigned long length = remaining < MAX_PACKET_PAYLOAD ? remaining : MAX_PACKET_PAYLOAD;
+        mysqlAppendByte(data, cast<unsigned int>(length & 0xFFl));
+        mysqlAppendByte(data, cast<unsigned int>((length >> 8l) & 0xFFl));
+        mysqlAppendByte(data, cast<unsigned int>((length >> 16l) & 0xFFl));
+        mysqlAppendByte(data, this.sequenceId);
+        this.sequenceId = (this.sequenceId + 1u) & 0xFFu;
+        if length > 0l { mysqlAppendBytes(data, payload.getSubstring(offset, cast<long>(length))); }
+        offset += length;
+        // A payload, that fills the last packet completely, is terminated by an empty packet
+        more = length == MAX_PACKET_PAYLOAD;
+    }
+    bool written = false;
+    unsafe {
+        written = this.transport.writeAll(cast<byte*>(data.getRaw()), data.getLength());
+    }
+    if !written { return this.lost<bool>("Could not send to the server"); }
+    return ok(true);
+}
+
+/**
+ * Starts a new command: resets the sequence id and sends the command byte with its arguments
+ */
+f<Result<bool>> MysqlConnection.writeCommand(unsigned int command, const String& arguments) {
+    if !this.isConnected() { return this.fail<bool>(CR_SERVER_GONE_ERROR, "HY000", MSG_NOT_CONNECTED, MSG_NOT_CONNECTED); }
+    this.lastError.clear();
+    this.lastUsedMillis = getCurrentMillis();
+    this.sequenceId = 0u;
+    // Discard anything left over from an earlier exchange
+    this.readBuffer.clear();
+    this.readPos = 0l;
+    String payload = String();
+    mysqlAppendByte(payload, command);
+    mysqlAppendBytes(payload, arguments);
+    return this.writePacket(payload);
+}
+
+/**
+ * Reads the fields of an OK packet (header 0x00, or 0xFE at the end of a result set with CLIENT_DEPRECATE_EOF) into a
+ * result
+ */
+p MysqlConnection.readOkPacket(const String& packet, MysqlResult& target) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    reader.skip(1l);
+    target.affectedRows = reader.lenEncInt();
+    target.insertId = reader.lenEncInt();
+    target.statusFlags = reader.u16();
+    target.warnings = reader.u16();
+    target.info = reader.restString();
+    this.statusFlags = target.statusFlags;
+}
+
+/**
+ * Checks if a packet is an EOF packet (which is short, unlike a row that starts with the byte 0xFE)
+ */
+f<bool> isEofPacket(const String& packet) {
+    return !packet.isEmpty() && mysqlByteAt(packet, 0l) == PACKET_EOF && packet.getLength() < 9l;
+}
+
+/**
+ * Reads the status flags and warnings of an EOF packet
+ */
+p MysqlConnection.readEofPacket(const String& packet, MysqlResult& target) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    reader.skip(1l);
+    target.warnings = reader.u16();
+    target.statusFlags = reader.u16();
+    this.statusFlags = target.statusFlags;
+}
+
+/**
+ * Reads a column definition packet
+ */
+f<MysqlColumn> readColumnDefinition(const String& packet) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    MysqlColumn column = MysqlColumn{};
+    const String _catalog = reader.lenEncString();
+    column.schema = reader.lenEncString();
+    column.table = reader.lenEncString();
+    column.orgTable = reader.lenEncString();
+    column.name = reader.lenEncString();
+    column.orgName = reader.lenEncString();
+    const unsigned long _fixedLength = reader.lenEncInt();
+    column.collation = reader.u16();
+    column.length = reader.u32();
+    column.columnType = reader.u8();
+    column.flags = reader.u16();
+    column.decimals = reader.u8();
+    return column;
+}
+
+/**
+ * Reads `count` column definitions, followed by an EOF packet unless CLIENT_DEPRECATE_EOF was agreed on
+ */
+f<Result<Vector<MysqlColumn>>> MysqlConnection.readColumnDefinitions(unsigned long count) {
+    Vector<MysqlColumn> columns = Vector<MysqlColumn>();
+    for unsigned long i = 0l; i < count; i++ {
+        Result<String> packetResult = this.readPacket();
+        if packetResult.isErr() { return err<Vector<MysqlColumn>>(packetResult.getErr()); }
+        const String packet = packetResult.unwrap();
+        columns.pushBack(readColumnDefinition(packet));
+    }
+    if count > 0l && (this.capabilities & CLIENT_DEPRECATE_EOF) == 0l {
+        Result<String> eofResult = this.readPacket();
+        if eofResult.isErr() { return err<Vector<MysqlColumn>>(eofResult.getErr()); }
+        const String eof = eofResult.unwrap();
+        if !isEofPacket(eof) { return this.malformed<Vector<MysqlColumn>>("Expected the end of the column definitions"); }
+    }
+    return ok(columns);
+}
+
+/**
+ * Reads a row of the text protocol
+ */
+f<Vector<MysqlValue>> readTextRow(const String& packet, unsigned long columnCount) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    Vector<MysqlValue> values = Vector<MysqlValue>(columnCount);
+    for unsigned long i = 0l; i < columnCount; i++ {
+        MysqlValue value = MysqlValue{};
+        value.isNull = reader.nullMarker();
+        value.text = value.isNull ? String() : reader.lenEncString();
+        values.pushBack(value);
+    }
+    return values;
+}
+
+/**
+ * Reads a row of the binary protocol
+ */
+f<Vector<MysqlValue>> readBinaryRow(const String& packet, const Vector<MysqlColumn>& columns) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    reader.skip(1l); // 0x00
+    const unsigned long columnCount = columns.getSize();
+    // The NULL bitmap starts at bit 2
+    const String nullBitmap = reader.fixedString((columnCount + 9l) / 8l);
+    Vector<MysqlValue> values = Vector<MysqlValue>(columnCount);
+    for unsigned long i = 0l; i < columnCount; i++ {
+        MysqlValue value = MysqlValue{};
+        const unsigned long bit = i + 2l;
+        value.isNull = (mysqlByteAt(nullBitmap, bit / 8l) & (1u << cast<unsigned int>(bit % 8l))) != 0u;
+        if value.isNull {
+            value.text = String();
+        } else {
+            const MysqlColumn& column = columns.get(i);
+            value.text = mysqlReadBinaryValue(reader, column.columnType, column.flags, column.decimals);
+        }
+        values.pushBack(value);
+    }
+    return values;
+}
+
+/**
+ * Reads the response to a query or the execution of a prepared statement: an OK packet, an ERR packet or a result set.
+ * With multiple statements, several of them follow each other; all of them are read.
+ *
+ * @param binary Rows are in the binary protocol (prepared statements)
+ * @return All results, or the error of the first statement, that failed
+ */
+f<Result<Vector<MysqlResult>>> MysqlConnection.readResults(bool binary) {
+    Vector<MysqlResult> results = Vector<MysqlResult>();
+    bool more = true;
+    while more {
+        MysqlResult current = MysqlResult{};
+        Result<String> firstResult = this.readPacket();
+        if firstResult.isErr() { return err<Vector<MysqlResult>>(firstResult.getErr()); }
+        const String first = firstResult.unwrap();
+        if first.isEmpty() { return this.malformed<Vector<MysqlResult>>("Empty response packet"); }
+        const unsigned int header = mysqlByteAt(first, 0l);
+        if header == PACKET_OK {
+            this.readOkPacket(first, current);
+        } else if header == PACKET_ERR {
+            this.statusFlags &= ~SERVER_MORE_RESULTS_EXISTS;
+            return this.serverError<Vector<MysqlResult>>(first);
+        } else if header == PACKET_LOCAL_INFILE {
+            // LOAD DATA LOCAL INFILE is not supported: answer with an empty file, the server then reports the error
+            const String empty = String();
+            const bool _ = this.writePacket(empty)!;
+            more = true;
+            continue;
+        } else {
+            MysqlPacketReader countReader = MysqlPacketReader(first);
+            const unsigned long columnCount = countReader.lenEncInt();
+            current.hasResultSet = true;
+            Result<Vector<MysqlColumn>> columnsResult = this.readColumnDefinitions(columnCount);
+            if columnsResult.isErr() { return err<Vector<MysqlResult>>(columnsResult.getErr()); }
+            current.columns = columnsResult.unwrap();
+            bool rowsDone = false;
+            while !rowsDone {
+                Result<String> packetResult = this.readPacket();
+                if packetResult.isErr() { return err<Vector<MysqlResult>>(packetResult.getErr()); }
+                const String packet = packetResult.unwrap();
+                const unsigned int rowHeader = packet.isEmpty() ? 0u : mysqlByteAt(packet, 0l);
+                if rowHeader == PACKET_ERR {
+                    return this.serverError<Vector<MysqlResult>>(packet);
+                } else if rowHeader == PACKET_EOF && packet.getLength() < 0xFFFFFFl && (isEofPacket(packet) || (this.capabilities & CLIENT_DEPRECATE_EOF) != 0l) {
+                    if (this.capabilities & CLIENT_DEPRECATE_EOF) != 0l { this.readOkPacket(packet, current); } else { this.readEofPacket(packet, current); }
+                    rowsDone = true;
+                } else if binary {
+                    current.rows.pushBack(readBinaryRow(packet, current.columns));
+                } else {
+                    current.rows.pushBack(readTextRow(packet, columnCount));
+                }
+            }
+        }
+        results.pushBack(current);
+        more = (this.statusFlags & SERVER_MORE_RESULTS_EXISTS) != 0u;
+    }
+    return ok(results);
+}
+
+// ----- Connection phase -----
+
+/**
+ * Data of the initial handshake packet of the server
+ */
+type MysqlHandshake struct {
+    unsigned int protocolVersion
+    String serverVersion
+    unsigned long connectionId
+    String nonce
+    unsigned long capabilities
+    unsigned int statusFlags
+    String authPlugin
+}
+
+f<MysqlHandshake> parseHandshake(const String& packet) {
+    MysqlPacketReader reader = MysqlPacketReader(packet);
+    MysqlHandshake handshake = MysqlHandshake{};
+    handshake.protocolVersion = reader.u8();
+    handshake.serverVersion = reader.nulString();
+    handshake.connectionId = reader.u32();
+    handshake.nonce = reader.fixedString(8l);
+    reader.skip(1l);
+    handshake.capabilities = cast<unsigned long>(reader.u16());
+    handshake.authPlugin = String(AUTH_NATIVE_PASSWORD);
+    if reader.atEnd() { return handshake; }
+    const unsigned int _charset = reader.u8();
+    handshake.statusFlags = reader.u16();
+    handshake.capabilities |= cast<unsigned long>(reader.u16()) << 16l;
+    const unsigned long nonceLength = cast<unsigned long>(reader.u8());
+    reader.skip(10l);
+    if (handshake.capabilities & CLIENT_SECURE_CONNECTION) != 0l {
+        // The second part of the nonce, at least 12 bytes, followed by a zero byte
+        const unsigned long secondLength = nonceLength > 21l ? nonceLength - 9l : 12l;
+        mysqlAppendBytes(handshake.nonce, reader.fixedString(secondLength));
+        reader.skip(1l);
+    }
+    if (handshake.capabilities & CLIENT_PLUGIN_AUTH) != 0l {
+        handshake.authPlugin = reader.nulString();
+    }
+    return handshake;
+}
+
+/**
+ * Points the trust store of a TLS context at the given CA file, or at the CA certificates of the system
+ */
+f<bool> loadTrustStore(SslCtx ctx, const String& caFile) {
+    if !caFile.isEmpty() { return sslCtxLoadVerifyLocations(ctx, caFile.getRaw()); }
+    if !sslCtxSetDefaultVerifyPaths(ctx) { return false; }
+    if fileExists(sslDefaultCertFile()) { return true; }
+    // OpenSSL may have been built for a distribution, that keeps the CA bundle elsewhere
+    foreach const string caBundle : [
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL 7
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/ssl/cert.pem"                                  // Alpine, macOS
+    ] {
+        if fileExists(caBundle) { return sslCtxLoadVerifyLocations(ctx, caBundle); }
+    }
+    return true;
+}
+
+/**
+ * Upgrades the connection to TLS, after the SSL request packet has been sent
+ */
+f<Result<bool>> MysqlConnection.startTls() {
+    SslCtx ctx = sslCtxNewClient();
+    if ctx == nil<SslCtx> { return this.fail<bool>(CR_SSL_CONNECTION_ERROR, "HY000", "Could not create the TLS context", MSG_TLS); }
+    this.transport.sslCtx = ctx;
+    const bool verify = this.options.sslMode == MysqlSslMode::VERIFY_CA || this.options.sslMode == MysqlSslMode::VERIFY_IDENTITY;
+    if verify {
+        if !loadTrustStore(ctx, this.options.sslCaFile) {
+            return this.fail<bool>(CR_SSL_CONNECTION_ERROR, "HY000", "Could not load the trusted CA certificates", MSG_TLS);
+        }
+        sslCtxSetVerifyPeer(ctx);
+    }
+    Ssl ssl = sslNew(ctx);
+    if ssl == nil<Ssl> { return this.fail<bool>(CR_SSL_CONNECTION_ERROR, "HY000", "Could not create the TLS connection", MSG_TLS); }
+    sslSetFd(ssl, this.transport.sock.getConnFd());
+    if this.options.sslMode == MysqlSslMode::VERIFY_IDENTITY { sslSetExpectedHost(ssl, this.options.host.getRaw()); }
+    if !sslConnect(ssl) {
+        const string reason = sslVerifyResultOk(ssl) ? "The TLS handshake failed" : "The TLS certificate of the server could not be verified";
+        sslFree(ssl);
+        return this.fail<bool>(CR_SSL_CONNECTION_ERROR, "HY000", reason, MSG_TLS);
+    }
+    this.transport.ssl = ssl;
+    this.secure = true;
+    return ok(true);
+}
+
+/**
+ * The response of the client to the challenge of an authentication method
+ *
+ * @param plugin Authentication method
+ * @param nonce Nonce of the server
+ * @param serverKey RSA public key of the server (PEM), "" if not known
+ * @return Response, or an error if the method is not supported or cannot be used on this connection
+ */
+f<Result<String>> MysqlConnection.authResponse(const String& plugin, const String& nonce, const String& serverKey) {
+    const String& password = this.options.password;
+    if plugin == AUTH_NATIVE_PASSWORD { return ok(mysqlScrambleNativePassword(password, nonce)); }
+    if plugin == AUTH_CACHING_SHA2_PASSWORD { return ok(mysqlScrambleCachingSha2Password(password, nonce)); }
+    if plugin == AUTH_SHA256_PASSWORD {
+        if password.isEmpty() || this.secure { return ok(mysqlClearPassword(password)); }
+        if !serverKey.isEmpty() {
+            Result<String> encrypted = mysqlEncryptPasswordRsa(password, nonce, serverKey);
+            if encrypted.isErr() { return this.fail<String>(CR_AUTH_PLUGIN_ERR, "HY000", encrypted.getErr().getMessage(), MSG_AUTH); }
+            return encrypted;
+        }
+        if this.options.allowPublicKeyRetrieval {
+            String request = String();
+            mysqlAppendByte(request, 1u); // Request the public key
+            return ok(request);
+        }
+        return this.fail<String>(CR_AUTH_PLUGIN_ERR, "HY000",
+            "sha256_password needs TLS, the public key of the server (serverPublicKey) or allowPublicKeyRetrieval", MSG_AUTH);
+    }
+    if plugin == AUTH_CLEAR_PASSWORD {
+        if !this.secure {
+            return this.fail<String>(CR_AUTH_PLUGIN_ERR, "HY000", "mysql_clear_password is only used over TLS", MSG_AUTH);
+        }
+        return ok(mysqlClearPassword(password));
+    }
+    String message = String("The authentication method is not supported: ");
+    mysqlAppendBytes(message, plugin);
+    this.lastError.code = CR_AUTH_PLUGIN_CANNOT_LOAD;
+    this.lastError.sqlState = String("HY000");
+    this.lastError.message = message;
+    return err<String>(cast<int>(CR_AUTH_PLUGIN_CANNOT_LOAD), MSG_AUTH);
+}
+
+/**
+ * Exchanges authentication packets with the server, until it accepts or rejects the client
+ */
+f<Result<bool>> MysqlConnection.authenticate(const String& initialPlugin, const String& initialNonce) {
+    String plugin = initialPlugin;
+    String nonce = initialNonce;
+    String serverKey = this.options.serverPublicKey;
+    while true {
+        Result<String> packetResult = this.readPacket();
+        if packetResult.isErr() { return err<bool>(packetResult.getErr()); }
+        const String packet = packetResult.unwrap();
+        if packet.isEmpty() { return this.malformed<bool>("Empty authentication packet"); }
+        const unsigned int header = mysqlByteAt(packet, 0l);
+        if header == PACKET_OK {
+            MysqlResult okResult = MysqlResult{};
+            this.readOkPacket(packet, okResult);
+            this.authPlugin = plugin;
+            return ok(true);
+        }
+        if header == PACKET_ERR {
+            this.broken = true;
+            Result<bool> failure = this.serverError<bool>(packet);
+            this.transport.close();
+            return failure;
+        }
+        if header == PACKET_EOF {
+            // Auth switch request: another method, with a new nonce
+            MysqlPacketReader reader = MysqlPacketReader(packet);
+            reader.skip(1l);
+            if reader.atEnd() {
+                return this.fail<bool>(CR_AUTH_PLUGIN_CANNOT_LOAD, "HY000", "The old password hashing of MySQL 4.0 is not supported", MSG_AUTH);
+            }
+            plugin = reader.nulString();
+            nonce = reader.restString();
+            if !nonce.isEmpty() && mysqlByteAt(nonce, nonce.getLength() - 1l) == 0u {
+                nonce = nonce.getSubstring(0l, cast<long>(nonce.getLength() - 1l));
+            }
+            Result<String> responseResult = this.authResponse(plugin, nonce, serverKey);
+            if responseResult.isErr() { return err<bool>(responseResult.getErr()); }
+            const String response = responseResult.unwrap();
+            const bool _ = this.writePacket(response)!;
+            continue;
+        }
+        if header != PACKET_AUTH_MORE_DATA { return this.malformed<bool>("Unexpected packet during the authentication"); }
+        const String data = packet.getSubstring(1l);
+        if plugin == AUTH_CACHING_SHA2_PASSWORD && data.getLength() == 1l && mysqlByteAt(data, 0l) == 3u {
+            // Fast authentication succeeded, the OK packet follows
+            continue;
+        }
+        if plugin == AUTH_CACHING_SHA2_PASSWORD && data.getLength() == 1l && mysqlByteAt(data, 0l) == 4u {
+            // Full authentication: the server needs the password itself
+            if this.secure {
+                const bool _ = this.writePacket(mysqlClearPassword(this.options.password))!;
+            } else if !serverKey.isEmpty() {
+                Result<String> encrypted = mysqlEncryptPasswordRsa(this.options.password, nonce, serverKey);
+                if encrypted.isErr() { return this.fail<bool>(CR_AUTH_PLUGIN_ERR, "HY000", encrypted.getErr().getMessage(), MSG_AUTH); }
+                const bool _ = this.writePacket(encrypted.unwrap())!;
+            } else if this.options.allowPublicKeyRetrieval {
+                String request = String();
+                mysqlAppendByte(request, 2u); // Request the public key
+                const bool _ = this.writePacket(request)!;
+            } else {
+                return this.fail<bool>(CR_AUTH_PLUGIN_ERR, "HY000",
+                    "Authentication requires a secure connection: use TLS, set serverPublicKey or allow public key retrieval", MSG_AUTH);
+            }
+            continue;
+        }
+        if (plugin == AUTH_CACHING_SHA2_PASSWORD || plugin == AUTH_SHA256_PASSWORD) && data.contains("PUBLIC KEY") {
+            // The public key, that the client requested
+            serverKey = data;
+            Result<String> encrypted = mysqlEncryptPasswordRsa(this.options.password, nonce, serverKey);
+            if encrypted.isErr() { return this.fail<bool>(CR_AUTH_PLUGIN_ERR, "HY000", encrypted.getErr().getMessage(), MSG_AUTH); }
+            const bool _ = this.writePacket(encrypted.unwrap())!;
+            continue;
+        }
+        return this.malformed<bool>("Unexpected data of the authentication method");
+    }
+    return ok(false);
+}
+
+/**
+ * Opens the connection to the server and logs in
+ *
+ * @param options Connection options
+ * @return true, or an error (with the details in lastError)
+ */
+public f<Result<bool>> MysqlConnection.connect(const MysqlOptions& options) {
+    if this.transport.open { this.close(); }
+    this.options = options;
+    this.lastError.clear();
+    this.broken = false;
+    this.secure = false;
+    this.readBuffer.clear();
+    this.readPos = 0l;
+    this.sequenceId = 0u;
+
+    Result<Socket> socketResult = openClientSocket(options.host.getRaw(), options.port);
+    if socketResult.isErr() {
+        return this.fail<bool>(CR_CONN_HOST_ERROR, "HY000", socketResult.getErr().getMessage(), MSG_CONNECT);
+    }
+    this.transport.sock = socketResult.unwrap();
+    this.transport.open = true;
+    if options.timeoutMillis > 0l { const bool _ = this.transport.sock.setTimeout(options.timeoutMillis); }
+
+    Result<bool> loggedIn = this.handshake();
+    if loggedIn.isErr() {
+        this.transport.close();
+        return loggedIn;
+    }
+
+    // Statements for every new connection
+    for unsigned long i = 0l; i < options.initCommands.getSize(); i++ {
+        Result<MysqlResult> initResult = this.query(options.initCommands.get(i));
+        if initResult.isErr() {
+            this.close();
+            return err<bool>(initResult.getErr());
+        }
+    }
+    this.lastUsedMillis = getCurrentMillis();
+    return ok(true);
+}
+
+/**
+ * The connection phase: initial handshake, TLS and authentication
+ */
+f<Result<bool>> MysqlConnection.handshake() {
+    Result<String> firstResult = this.readPacket();
+    if firstResult.isErr() { return err<bool>(firstResult.getErr()); }
+    const String first = firstResult.unwrap();
+    if !first.isEmpty() && mysqlByteAt(first, 0l) == PACKET_ERR {
+        // E.g. too many connections or a blocked host
+        return this.serverError<bool>(first);
+    }
+    const MysqlHandshake handshake = parseHandshake(first);
+    if handshake.protocolVersion != 10u || (handshake.capabilities & CLIENT_PROTOCOL_41) == 0l {
+        return this.fail<bool>(CR_MALFORMED_PACKET, "08004", "The server speaks an unsupported protocol version", MSG_CONNECT);
+    }
+    this.serverVersion = handshake.serverVersion;
+    this.connectionId = handshake.connectionId;
+    this.statusFlags = handshake.statusFlags;
+
+    // Capabilities of the client, limited to those of the server
+    unsigned long wanted = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS |
+                           CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS | CLIENT_PLUGIN_AUTH |
+                           CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+    if !this.options.database.isEmpty() { wanted |= CLIENT_CONNECT_WITH_DB; }
+    if this.options.multipleStatements { wanted |= CLIENT_MULTI_STATEMENTS; }
+    if this.options.foundRows { wanted |= CLIENT_FOUND_ROWS; }
+    const bool serverTls = (handshake.capabilities & CLIENT_SSL) != 0l;
+    const bool useTls = this.options.sslMode != MysqlSslMode::DISABLED && serverTls;
+    if !serverTls && this.options.sslMode != MysqlSslMode::DISABLED && this.options.sslMode != MysqlSslMode::PREFERRED {
+        return this.fail<bool>(CR_SSL_CONNECTION_ERROR, "HY000", "The server does not support TLS, but the TLS mode requires it", MSG_TLS);
+    }
+    if useTls { wanted |= CLIENT_SSL; }
+    this.capabilities = wanted & handshake.capabilities;
+    const unsigned int collation = this.options.collation;
+
+    if useTls {
+        // SSL request: the first 32 bytes of the handshake response, then the TLS handshake
+        MysqlPacketWriter sslRequest = MysqlPacketWriter();
+        sslRequest.u32(this.capabilities);
+        sslRequest.u32(MAX_PACKET_PAYLOAD);
+        sslRequest.u8(collation);
+        sslRequest.zeros(23l);
+        const bool _ = this.writePacket(sslRequest.data)!;
+        const bool _tls = this.startTls()!;
+    }
+
+    // Handshake response
+    String plugin = handshake.authPlugin;
+    if plugin != AUTH_NATIVE_PASSWORD && plugin != AUTH_CACHING_SHA2_PASSWORD && plugin != AUTH_SHA256_PASSWORD {
+        // Unknown default method of the server: answer for caching_sha2_password, the server switches if needed
+        plugin = String(AUTH_CACHING_SHA2_PASSWORD);
+    }
+    const String emptyKey = String();
+    String authData = String();
+    if plugin == AUTH_SHA256_PASSWORD && !this.secure && this.options.serverPublicKey.isEmpty() {
+        // Ask for the key later, in the authentication exchange
+        if !this.options.password.isEmpty() { mysqlAppendByte(authData, 1u); }
+    } else {
+        Result<String> authDataResult = this.authResponse(plugin, handshake.nonce, this.options.serverPublicKey);
+        if authDataResult.isErr() { return err<bool>(authDataResult.getErr()); }
+        authData = authDataResult.unwrap();
+    }
+    MysqlPacketWriter response = MysqlPacketWriter();
+    response.u32(this.capabilities);
+    response.u32(MAX_PACKET_PAYLOAD);
+    response.u8(collation);
+    response.zeros(23l);
+    response.nulString(this.options.user);
+    if (this.capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0l {
+        response.lenEncString(authData);
+    } else {
+        response.u8(cast<unsigned int>(authData.getLength()));
+        response.bytes(authData);
+    }
+    if (this.capabilities & CLIENT_CONNECT_WITH_DB) != 0l { response.nulString(this.options.database); }
+    if (this.capabilities & CLIENT_PLUGIN_AUTH) != 0l { response.nulString(plugin); }
+    const bool _ = this.writePacket(response.data)!;
+    return this.authenticate(plugin, handshake.nonce);
+}
+
+/**
+ * Closes the connection. Safe to call more than once.
+ */
+public p MysqlConnection.close() {
+    if this.transport.open && !this.broken {
+        // Say goodbye, the server does not answer
+        this.sequenceId = 0u;
+        String quit = String();
+        mysqlAppendByte(quit, COM_QUIT);
+        const Result<bool> _ = this.writePacket(quit);
+    }
+    this.transport.close();
+    this.broken = false;
+}
+
+/**
+ * Forgets the connection without closing it, after it was handed over to another owner (e.g. a pool)
+ */
+p MysqlConnection.detach() {
+    this.transport = MysqlTransport();
+    this.broken = false;
+}
+
+// ----- Commands -----
+
+/**
+ * Runs a statement (or several, separated by semicolons, with MysqlOptions.multipleStatements) and returns its result.
+ * If several statements run, the result of the first one is returned and the others are read and discarded; the call
+ * fails if any of them fails. Use `queryAll` to get the results of all statements.
+ *
+ * @param sql Statement
+ * @return Result of the (first) statement
+ */
+public f<Result<MysqlResult>> MysqlConnection.query(const String& sql) {
+    const bool _ = this.writeCommand(COM_QUERY, sql)!;
+    Result<Vector<MysqlResult>> resultsResult = this.readResults(false);
+    if resultsResult.isErr() { return err<MysqlResult>(resultsResult.getErr()); }
+    Vector<MysqlResult> results = resultsResult.unwrap();
+    return ok(results.get(0l));
+}
+
+public f<Result<MysqlResult>> MysqlConnection.query(string sql) {
+    return this.query(String(sql));
+}
+
+/**
+ * Runs a statement with parameters for its `?` placeholders. The parameters are substituted as escaped SQL literals by
+ * the client (like mysql2's `query` does), so this works with every statement and needs only one round trip. Use
+ * `execute` for server-side prepared statements.
+ *
+ * @param sql Statement with `?` placeholders
+ * @param params One parameter per placeholder
+ * @return Result of the (first) statement
+ */
+public f<Result<MysqlResult>> MysqlConnection.query(const String& sql, const Vector<MysqlParam>& params) {
+    Result<String> statement = mysqlFormat(sql, params, this.hasNoBackslashEscapes());
+    if statement.isErr() {
+        return this.fail<MysqlResult>(CR_PARAMS_NOT_BOUND, "HY000", "The number of parameters does not match the placeholders", MSG_PARAMS);
+    }
+    return this.query(statement.unwrap());
+}
+
+public f<Result<MysqlResult>> MysqlConnection.query(string sql, const Vector<MysqlParam>& params) {
+    return this.query(String(sql), params);
+}
+
+/**
+ * Runs one or more statements, separated by semicolons (needs MysqlOptions.multipleStatements for more than one), and
+ * returns the results of all of them. Fails with the error of the first statement, that fails; the following ones do
+ * not run.
+ */
+public f<Result<Vector<MysqlResult>>> MysqlConnection.queryAll(const String& sql) {
+    const bool _ = this.writeCommand(COM_QUERY, sql)!;
+    return this.readResults(false);
+}
+
+public f<Result<Vector<MysqlResult>>> MysqlConnection.queryAll(string sql) {
+    return this.queryAll(String(sql));
+}
+
+/**
+ * The statement with the parameters substituted, as `query` would send it
+ */
+public f<Result<String>> MysqlConnection.format(const String& sql, const Vector<MysqlParam>& params) {
+    return mysqlFormat(sql, params, this.hasNoBackslashEscapes());
+}
+
+/**
+ * Quotes a string as SQL string literal, for the SQL mode of the server
+ */
+public f<String> MysqlConnection.quote(const String& value) {
+    return mysqlQuoteString(value, this.hasNoBackslashEscapes());
+}
+
+/**
+ * Prepares a statement on the server. Execute it with `executeStatement` as often as needed and free it with
+ * `closeStatement`.
+ *
+ * @param sql Statement with `?` placeholders
+ * @return The prepared statement
+ */
+public f<Result<MysqlStatement>> MysqlConnection.prepare(const String& sql) {
+    const bool _ = this.writeCommand(COM_STMT_PREPARE, sql)!;
+    Result<String> firstResult = this.readPacket();
+    if firstResult.isErr() { return err<MysqlStatement>(firstResult.getErr()); }
+    const String first = firstResult.unwrap();
+    if !first.isEmpty() && mysqlByteAt(first, 0l) == PACKET_ERR { return this.serverError<MysqlStatement>(first); }
+    MysqlPacketReader reader = MysqlPacketReader(first);
+    reader.skip(1l);
+    MysqlStatement statement = MysqlStatement{};
+    statement.sql = sql;
+    statement.id = reader.u32();
+    const unsigned long columnCount = cast<unsigned long>(reader.u16());
+    statement.paramCount = reader.u16();
+    if reader.failed { return this.malformed<MysqlStatement>("Malformed response to the prepare command"); }
+    Result<Vector<MysqlColumn>> paramsResult = this.readColumnDefinitions(cast<unsigned long>(statement.paramCount));
+    if paramsResult.isErr() { return err<MysqlStatement>(paramsResult.getErr()); }
+    Result<Vector<MysqlColumn>> columnsResult = this.readColumnDefinitions(columnCount);
+    if columnsResult.isErr() { return err<MysqlStatement>(columnsResult.getErr()); }
+    statement.columns = columnsResult.unwrap();
+    return ok(statement);
+}
+
+public f<Result<MysqlStatement>> MysqlConnection.prepare(string sql) {
+    return this.prepare(String(sql));
+}
+
+/**
+ * Executes a prepared statement with the given parameters. The results come in the binary protocol and are converted
+ * to the same text as the results of `query`.
+ *
+ * @param statement Statement from `prepare`
+ * @param params One parameter per placeholder
+ * @return Result of the statement
+ */
+public f<Result<MysqlResult>> MysqlConnection.executeStatement(const MysqlStatement& statement, const Vector<MysqlParam>& params) {
+    if params.getSize() != cast<unsigned long>(statement.paramCount) {
+        return this.fail<MysqlResult>(CR_PARAMS_NOT_BOUND, "HY000", "The number of parameters does not match the placeholders", MSG_PARAMS);
+    }
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u32(statement.id);
+    writer.u8(0u);  // No cursor
+    writer.u32(1l); // Iteration count
+    const unsigned long count = params.getSize();
+    if count > 0l {
+        // NULL bitmap
+        for unsigned long byteIndex = 0l; byteIndex < (count + 7l) / 8l; byteIndex++ {
+            unsigned int bits = 0u;
+            for unsigned long bit = 0l; bit < 8l; bit++ {
+                const unsigned long index = byteIndex * 8l + bit;
+                if index < count {
+                    const MysqlParam& param = params.get(index);
+                    if param.kind == MysqlParamKind::NULL { bits |= 1u << cast<unsigned int>(bit); }
+                }
+            }
+            writer.u8(bits);
+        }
+        writer.u8(1u); // New parameters are bound, their types follow
+        for unsigned long i = 0l; i < count; i++ {
+            const MysqlParam& param = params.get(i);
+            switch param.kind {
+                case MysqlParamKind::NULL: { writer.u16(MYSQL_TYPE_NULL); }
+                case MysqlParamKind::INTEGER: { writer.u16(MYSQL_TYPE_LONGLONG); }
+                case MysqlParamKind::UNSIGNED: { writer.u16(MYSQL_TYPE_LONGLONG | 0x8000u); }
+                case MysqlParamKind::DOUBLE: { writer.u16(MYSQL_TYPE_DOUBLE); }
+                case MysqlParamKind::BLOB: { writer.u16(MYSQL_TYPE_BLOB); }
+                default: { writer.u16(MYSQL_TYPE_VAR_STRING); }
+            }
+        }
+        for unsigned long i = 0l; i < count; i++ {
+            const MysqlParam& param = params.get(i);
+            switch param.kind {
+                case MysqlParamKind::NULL: {}
+                case MysqlParamKind::INTEGER, MysqlParamKind::UNSIGNED: { writer.u64(cast<unsigned long>(param.intValue)); }
+                case MysqlParamKind::DOUBLE: { writer.u64(mysqlDoubleToBits(param.doubleValue)); }
+                default: { writer.lenEncString(param.text); }
+            }
+        }
+    }
+    const bool _ = this.writeCommand(COM_STMT_EXECUTE, writer.data)!;
+    Result<Vector<MysqlResult>> resultsResult = this.readResults(true);
+    if resultsResult.isErr() { return err<MysqlResult>(resultsResult.getErr()); }
+    Vector<MysqlResult> results = resultsResult.unwrap();
+    return ok(results.get(0l));
+}
+
+/**
+ * Frees a prepared statement on the server
+ */
+public f<Result<bool>> MysqlConnection.closeStatement(const MysqlStatement& statement) {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u32(statement.id);
+    // The server does not answer this command
+    return this.writeCommand(COM_STMT_CLOSE, writer.data);
+}
+
+/**
+ * Prepares, executes and frees a statement on the server (server-side parameter binding, binary protocol). The
+ * parameters never become part of the SQL text, but it takes three commands; `query` with parameters needs one.
+ *
+ * @param sql Statement with `?` placeholders
+ * @param params One parameter per placeholder
+ * @return Result of the statement
+ */
+public f<Result<MysqlResult>> MysqlConnection.execute(const String& sql, const Vector<MysqlParam>& params) {
+    Result<MysqlStatement> statementResult = this.prepare(sql);
+    if statementResult.isErr() { return err<MysqlResult>(statementResult.getErr()); }
+    const MysqlStatement statement = statementResult.unwrap();
+    Result<MysqlResult> executed = this.executeStatement(statement, params);
+    if this.isConnected() {
+        const MysqlError error = this.lastError;
+        const Result<bool> _ = this.closeStatement(statement);
+        this.lastError = error;
+    }
+    return executed;
+}
+
+public f<Result<MysqlResult>> MysqlConnection.execute(string sql, const Vector<MysqlParam>& params) {
+    return this.execute(String(sql), params);
+}
+
+/**
+ * Checks if the server is still there
+ */
+public f<Result<bool>> MysqlConnection.ping() {
+    const String noArguments = String();
+    const bool _ = this.writeCommand(COM_PING, noArguments)!;
+    Result<Vector<MysqlResult>> resultsResult = this.readResults(false);
+    if resultsResult.isErr() { return err<bool>(resultsResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Changes the default database
+ */
+public f<Result<bool>> MysqlConnection.selectDatabase(const String& database) {
+    const bool _ = this.writeCommand(COM_INIT_DB, database)!;
+    Result<Vector<MysqlResult>> resultsResult = this.readResults(false);
+    if resultsResult.isErr() { return err<bool>(resultsResult.getErr()); }
+    this.options.database = database;
+    return ok(true);
+}
+
+/**
+ * Resets the session state (open transaction, variables, temporary tables, prepared statements), without logging in
+ * again. The init commands of the options run again afterwards.
+ */
+public f<Result<bool>> MysqlConnection.resetSession() {
+    const String noArguments = String();
+    const bool _ = this.writeCommand(COM_RESET_CONNECTION, noArguments)!;
+    Result<Vector<MysqlResult>> resultsResult = this.readResults(false);
+    if resultsResult.isErr() { return err<bool>(resultsResult.getErr()); }
+    for unsigned long i = 0l; i < this.options.initCommands.getSize(); i++ {
+        const String command = this.options.initCommands.get(i);
+        Result<MysqlResult> initResultResult = this.query(command);
+        if initResultResult.isErr() { return err<bool>(initResultResult.getErr()); }
+    }
+    return ok(true);
+}
+
+/**
+ * Starts a transaction
+ */
+public f<Result<bool>> MysqlConnection.begin() {
+    Result<MysqlResult> discardedResult = this.query("START TRANSACTION");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Commits the open transaction
+ */
+public f<Result<bool>> MysqlConnection.commit() {
+    Result<MysqlResult> discardedResult = this.query("COMMIT");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+/**
+ * Rolls the open transaction back
+ */
+public f<Result<bool>> MysqlConnection.rollback() {
+    Result<MysqlResult> discardedResult = this.query("ROLLBACK");
+    if discardedResult.isErr() { return err<bool>(discardedResult.getErr()); }
+    return ok(true);
+}
+
+// ===== Connection pool =====
+
+/**
+ * A thread-safe pool of connections with the same options. `acquire` hands out an idle connection (or opens a new one,
+ * up to `maxConnections`, or waits until one is released), `release` takes it back. Connections, that broke or still
+ * have a transaction open, are closed on release instead of being reused, and idle connections are pinged before they
+ * are handed out again after `pingAfterIdleMillis`.
+ * The pool must not be copied, share it by reference or pointer.
+ */
+public type MysqlPool struct {
+    public MysqlOptions options
+    public unsigned long maxConnections
+    public long pingAfterIdleMillis
+    Vector<MysqlConnection> idle
+    unsigned long openCount
+    bool closed
+    Mutex mutex
+    ConditionVariable available
+}
+
+/**
+ * Creates a pool. No connection is opened before the first `acquire`.
+ *
+ * @param options Options of every connection, including their init commands
+ * @param maxConnections Maximum number of open connections
+ */
+public p MysqlPool.ctor(const MysqlOptions& options, unsigned long maxConnections = 10l) {
+    this.options = options;
+    this.maxConnections = maxConnections > 0l ? maxConnections : 1l;
+    this.pingAfterIdleMillis = 30000l;
+    this.idle = Vector<MysqlConnection>();
+    this.openCount = 0l;
+    this.closed = false;
+}
+
+/**
+ * Takes a connection from the pool, opening a new one if none is idle and the limit is not reached, or waiting for one
+ * to be released otherwise. Hand it back with `release`.
+ *
+ * @param target Connection to fill in; on failure, its lastError tells why no connection could be opened
+ * @return true, or an error
+ */
+public f<Result<bool>> MysqlPool.acquire(MysqlConnection& target) {
+    this.mutex.acquire();
+    while true {
+        if this.closed {
+            this.mutex.release();
+            target.lastError.code = CR_CONN_HOST_ERROR;
+            target.lastError.sqlState = String("HY000");
+            target.lastError.message = String("The pool is closed");
+            return err<bool>(cast<int>(CR_CONN_HOST_ERROR), MSG_CONNECT);
+        }
+        if !this.idle.isEmpty() {
+            MysqlConnection candidate = this.idle.popBack();
+            this.mutex.release();
+            const bool stale = getCurrentMillis() - candidate.lastUsedMillis >= this.pingAfterIdleMillis;
+            if !stale || candidate.ping().isOk() {
+                target = candidate;
+                target.lastError.clear();
+                return ok(true);
+            }
+            // The server closed the connection meanwhile (e.g. wait_timeout), try the next one
+            candidate.close();
+            this.mutex.acquire();
+            this.openCount--;
+            continue;
+        }
+        if this.openCount < this.maxConnections {
+            this.openCount++;
+            this.mutex.release();
+            Result<bool> connected = target.connect(this.options);
+            if connected.isErr() {
+                this.mutex.acquire();
+                this.openCount--;
+                this.available.notifyOne();
+                this.mutex.release();
+            }
+            return connected;
+        }
+        this.available.wait(this.mutex);
+    }
+    return ok(false);
+}
+
+/**
+ * Hands a connection back to the pool. The given connection object is detached from it afterwards and must not be used
+ * any more (until the next `acquire`).
+ */
+public p MysqlPool.release(MysqlConnection& connection) {
+    // A broken connection or one with an open transaction would surprise the next user
+    bool reusable = connection.isConnected() && !connection.isInTransaction();
+    this.mutex.acquire();
+    if this.closed { reusable = false; }
+    this.mutex.release();
+    if !reusable {
+        connection.close();
+        connection.detach();
+        this.mutex.acquire();
+        if this.openCount > 0l { this.openCount--; }
+        this.available.notifyOne();
+        this.mutex.release();
+        return;
+    }
+    this.mutex.acquire();
+    this.idle.pushBack(connection);
+    this.available.notifyOne();
+    this.mutex.release();
+    connection.detach();
+}
+
+/**
+ * Number of open connections, idle and in use
+ */
+public f<unsigned long> MysqlPool.getOpenCount() {
+    this.mutex.acquire();
+    const unsigned long count = this.openCount;
+    this.mutex.release();
+    return count;
+}
+
+/**
+ * Number of idle connections
+ */
+public f<unsigned long> MysqlPool.getIdleCount() {
+    this.mutex.acquire();
+    const unsigned long count = this.idle.getSize();
+    this.mutex.release();
+    return count;
+}
+
+/**
+ * Closes all idle connections. Connections in use are closed when they are released. `acquire` fails afterwards.
+ */
+public p MysqlPool.close() {
+    this.mutex.acquire();
+    this.closed = true;
+    while !this.idle.isEmpty() {
+        MysqlConnection connection = this.idle.popBack();
+        connection.close();
+        this.openCount--;
+    }
+    this.available.notifyAll();
+    this.mutex.release();
+}
+
+// ===== Connection URLs =====
+
+/**
+ * Value of a hex digit, or -1
+ */
+f<int> hexDigitValue(char c) {
+    if c >= '0' && c <= '9' { return cast<int>(c) - cast<int>('0'); }
+    if c >= 'a' && c <= 'f' { return cast<int>(c) - cast<int>('a') + 10; }
+    if c >= 'A' && c <= 'F' { return cast<int>(c) - cast<int>('A') + 10; }
+    return -1;
+}
+
+/**
+ * Decodes the %XX escapes of a part of a URL
+ */
+f<String> percentDecode(const String& text) {
+    String decoded = String();
+    unsigned long i = 0l;
+    while i < text.getLength() {
+        const char c = text[i];
+        if c == '%' && i + 2l < text.getLength() && hexDigitValue(text[i + 1l]) >= 0 && hexDigitValue(text[i + 2l]) >= 0 {
+            mysqlAppendByte(decoded, cast<unsigned int>(hexDigitValue(text[i + 1l]) * 16 + hexDigitValue(text[i + 2l])));
+            i += 3l;
+        } else {
+            decoded.append(c == '+' ? ' ' : c);
+            i++;
+        }
+    }
+    return decoded;
+}
+
+/**
+ * Lower case of an ASCII text, with '-' turned into '_'
+ */
+f<String> normalizeKey(const String& text) {
+    String normalized = String();
+    for unsigned long i = 0l; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c >= 'A' && c <= 'Z' {
+            normalized.append(cast<char>(cast<int>(c) + 32));
+        } else {
+            normalized.append(c == '-' ? '_' : c);
+        }
+    }
+    return normalized;
+}
+
+/**
+ * Parses a boolean option value
+ */
+f<bool> parseFlag(const String& value) {
+    const String normalized = normalizeKey(value);
+    return normalized == "" || normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
+/**
+ * Parses an unsigned decimal number, or returns -1 if the text is none
+ */
+f<long> parseNumber(const String& text) {
+    if text.isEmpty() || text.getLength() > 18l { return -1l; }
+    long value = 0l;
+    for unsigned long i = 0l; i < text.getLength(); i++ {
+        const char c = text[i];
+        if c < '0' || c > '9' { return -1l; }
+        value = value * 10l + cast<long>(cast<int>(c) - cast<int>('0'));
+    }
+    return value;
+}
+
+/**
+ * Applies an option of the query part of a connection URL
+ */
+f<bool> applyUrlOption(MysqlOptions& options, const String& rawKey, const String& value) {
+    const String key = normalizeKey(rawKey);
+    if key == "ssl_mode" || key == "sslmode" {
+        const String mode = normalizeKey(value);
+        if mode == "disabled" { options.sslMode = MysqlSslMode::DISABLED; return true; }
+        if mode == "preferred" { options.sslMode = MysqlSslMode::PREFERRED; return true; }
+        if mode == "required" { options.sslMode = MysqlSslMode::REQUIRED; return true; }
+        if mode == "verify_ca" { options.sslMode = MysqlSslMode::VERIFY_CA; return true; }
+        if mode == "verify_identity" { options.sslMode = MysqlSslMode::VERIFY_IDENTITY; return true; }
+        return false;
+    }
+    if key == "ssl_ca" || key == "sslca" { options.sslCaFile = value; return true; }
+    if key == "allowpublickeyretrieval" || key == "allow_public_key_retrieval" { options.allowPublicKeyRetrieval = parseFlag(value); return true; }
+    if key == "multiplestatements" || key == "multi_statements" { options.multipleStatements = parseFlag(value); return true; }
+    if key == "foundrows" || key == "found_rows" { options.foundRows = parseFlag(value); return true; }
+    if key == "timeout" || key == "timeoutmillis" {
+        const long millis = parseNumber(value);
+        if millis < 0l { return false; }
+        options.timeoutMillis = cast<unsigned long>(millis);
+        return true;
+    }
+    if key == "collation" {
+        const long collation = parseNumber(value);
+        if collation <= 0l || collation > 0xFFFFl { return false; }
+        options.collation = cast<unsigned int>(collation);
+        return true;
+    }
+    if key == "charset" {
+        // Only the character sets, that the quoting of string literals is safe for
+        const String charset = normalizeKey(value);
+        if charset == "utf8mb4" { options.collation = MYSQL_COLLATION_UTF8MB4_GENERAL_CI; return true; }
+        if charset == "utf8" || charset == "utf8mb3" { options.collation = 33u; return true; }
+        if charset == "latin1" { options.collation = 8u; return true; }
+        if charset == "binary" { options.collation = MYSQL_COLLATION_BINARY; return true; }
+        return false;
+    }
+    return false;
+}
+
+/**
+ * Parses a connection URL of the form
+ * `mysql://user:password@host:port/database?sslMode=required&allowPublicKeyRetrieval=true` into options.
+ * User, password and database may contain %XX escapes. Supported options (case-insensitive, also with dashes or
+ * underscores): sslMode (disabled, preferred, required, verify_ca, verify_identity), sslCa, allowPublicKeyRetrieval,
+ * multipleStatements, foundRows, timeout (milliseconds), collation (id) and charset (utf8mb4, utf8, latin1, binary).
+ *
+ * @param url Connection URL, with the scheme mysql:// or mariadb://
+ * @return Options, or an error if the URL is malformed or has an unknown option
+ */
+public f<Result<MysqlOptions>> parseMysqlUrl(const String& url) {
+    unsigned long start = 0l;
+    if url.startsWith("mysql://") {
+        start = 8l;
+    } else if url.startsWith("mariadb://") {
+        start = 10l;
+    } else {
+        return err<MysqlOptions>("The URL does not start with mysql://");
+    }
+    MysqlOptions options = MysqlOptions();
+    const String rest = url.getSubstring(start);
+    // Split off the query and the path
+    String query = String();
+    String location = rest;
+    const long queryStart = rest.find('?');
+    if queryStart >= 0l {
+        query = rest.getSubstring(cast<unsigned long>(queryStart) + 1l);
+        location = rest.getSubstring(0l, queryStart);
+    }
+    String authority = location;
+    const long pathStart = location.find('/');
+    if pathStart >= 0l {
+        options.database = percentDecode(location.getSubstring(cast<unsigned long>(pathStart) + 1l));
+        authority = location.getSubstring(0l, pathStart);
+    }
+    // User info
+    String hostPort = authority;
+    const long at = authority.rfind('@');
+    if at >= 0l {
+        const String userInfo = authority.getSubstring(0l, at);
+        hostPort = authority.getSubstring(cast<unsigned long>(at) + 1l);
+        const long colon = userInfo.find(':');
+        if colon >= 0l {
+            options.user = percentDecode(userInfo.getSubstring(0l, colon));
+            options.password = percentDecode(userInfo.getSubstring(cast<unsigned long>(colon) + 1l));
+        } else {
+            options.user = percentDecode(userInfo);
+        }
+    }
+    // Host and port, IPv6 addresses in brackets
+    String portText = String();
+    if hostPort.startsWith("[") {
+        const long close = hostPort.find(']');
+        if close < 0l { return err<MysqlOptions>("The URL has an unterminated IPv6 address"); }
+        options.host = hostPort.getSubstring(1l, close - 1l);
+        if cast<unsigned long>(close) + 1l < hostPort.getLength() {
+            if hostPort[cast<unsigned long>(close) + 1l] != ':' { return err<MysqlOptions>("The URL has a malformed host"); }
+            portText = hostPort.getSubstring(cast<unsigned long>(close) + 2l);
+        }
+    } else {
+        const long colon = hostPort.rfind(':');
+        if colon >= 0l {
+            options.host = hostPort.getSubstring(0l, colon);
+            portText = hostPort.getSubstring(cast<unsigned long>(colon) + 1l);
+        } else {
+            options.host = hostPort;
+        }
+    }
+    if options.host.isEmpty() { options.host = String("127.0.0.1"); }
+    if !portText.isEmpty() {
+        const long port = parseNumber(portText);
+        if port <= 0l || port > 65535l { return err<MysqlOptions>("The URL has an invalid port"); }
+        options.port = cast<unsigned short>(port);
+    }
+    // Options
+    unsigned long position = 0l;
+    while position < query.getLength() {
+        long end = query.find('&', position);
+        if end < 0l { end = cast<long>(query.getLength()); }
+        const String pair = query.getSubstring(position, end - cast<long>(position));
+        if !pair.isEmpty() {
+            const long equals = pair.find('=');
+            const String key = equals >= 0l ? pair.getSubstring(0l, equals) : pair;
+            const String value = equals >= 0l ? percentDecode(pair.getSubstring(cast<unsigned long>(equals) + 1l)) : String();
+            if !applyUrlOption(options, key, value) { return err<MysqlOptions>("The URL has an unknown option or an invalid option value"); }
+        }
+        position = cast<unsigned long>(end) + 1l;
+    }
+    return ok(options);
+}
+
+public f<Result<MysqlOptions>> parseMysqlUrl(string url) {
+    return parseMysqlUrl(String(url));
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlFormatParams() {
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam(42l));
+    params.pushBack(MysqlParam("O'Reilly"));
+    params.pushBack(MysqlParam());
+    params.pushBack(MysqlParam(true));
+    params.pushBack(MysqlParam(2.5));
+    params.pushBack(mysqlUnsigned(18446744073709551615ul));
+    params.pushBack(mysqlBlob(String("ab")));
+    Result<String> statement = mysqlFormat(String("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?)"), params);
+    assert statement.isOk();
+    assert statement.unwrap() == "INSERT INTO t VALUES (42, 'O\\'Reilly', NULL, 1, 2.5, 18446744073709551615, X'6162')";
+    Result<String> noBackslash = mysqlFormat(String("SELECT ?"), Vector<MysqlParam>(), true);
+    assert noBackslash.isErr();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlParseUrl() {
+    Result<MysqlOptions> parsed = parseMysqlUrl("mysql://rack:p%40ss%3Aword@db.example.com:3307/rack?ssl-mode=VERIFY_IDENTITY&allowPublicKeyRetrieval=true&timeout=5000&charset=utf8mb4");
+    assert parsed.isOk();
+    const MysqlOptions& options = parsed.unwrap();
+    assert options.user == "rack";
+    assert options.password == "p@ss:word";
+    assert options.host == "db.example.com";
+    assert options.port == 3307s;
+    assert options.database == "rack";
+    assert options.sslMode == MysqlSslMode::VERIFY_IDENTITY;
+    assert options.allowPublicKeyRetrieval;
+    assert options.timeoutMillis == 5000l;
+    assert options.collation == MYSQL_COLLATION_UTF8MB4_GENERAL_CI;
+
+    Result<MysqlOptions> minimal = parseMysqlUrl("mysql://localhost");
+    assert minimal.isOk();
+    const MysqlOptions& defaults = minimal.unwrap();
+    assert defaults.host == "localhost";
+    assert defaults.port == MYSQL_DEFAULT_PORT;
+    assert defaults.user.isEmpty();
+    assert defaults.database.isEmpty();
+    assert defaults.sslMode == MysqlSslMode::PREFERRED;
+
+    Result<MysqlOptions> ipv6 = parseMysqlUrl("mariadb://root@[::1]:3308/");
+    assert ipv6.isOk();
+    const MysqlOptions& ipv6Options = ipv6.unwrap();
+    assert ipv6Options.host == "::1";
+    assert ipv6Options.port == 3308s;
+    assert ipv6Options.user == "root";
+
+    assert parseMysqlUrl("postgres://localhost").isErr();
+    assert parseMysqlUrl("mysql://localhost:99999").isErr();
+    assert parseMysqlUrl("mysql://localhost/db?unknown=1").isErr();
+    assert parseMysqlUrl("mysql://localhost/db?sslMode=sometimes").isErr();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlResultAccessAndJson() {
+    MysqlResult res = MysqlResult{};
+    res.hasResultSet = true;
+    MysqlColumn idColumn = MysqlColumn{};
+    idColumn.name = String("id");
+    idColumn.columnType = MYSQL_TYPE_LONGLONG;
+    idColumn.collation = MYSQL_COLLATION_BINARY;
+    MysqlColumn nameColumn = MysqlColumn{};
+    nameColumn.name = String("name");
+    nameColumn.columnType = MYSQL_TYPE_VAR_STRING;
+    nameColumn.collation = MYSQL_COLLATION_UTF8MB4_GENERAL_CI;
+    MysqlColumn bigColumn = MysqlColumn{};
+    bigColumn.name = String("big");
+    bigColumn.columnType = MYSQL_TYPE_LONGLONG;
+    MysqlColumn jsonColumn = MysqlColumn{};
+    jsonColumn.name = String("doc");
+    jsonColumn.columnType = MYSQL_TYPE_JSON;
+    res.columns.pushBack(idColumn);
+    res.columns.pushBack(nameColumn);
+    res.columns.pushBack(bigColumn);
+    res.columns.pushBack(jsonColumn);
+    Vector<MysqlValue> row = Vector<MysqlValue>();
+    row.pushBack(MysqlValue{false, String("42")});
+    row.pushBack(MysqlValue{false, String("say \"hi\"\n")});
+    row.pushBack(MysqlValue{false, String("9007199254740993")});
+    row.pushBack(MysqlValue{false, String("{\"a\": [1, 2]}")});
+    res.rows.pushBack(row);
+    Vector<MysqlValue> nullRow = Vector<MysqlValue>();
+    nullRow.pushBack(MysqlValue{false, String("-7")});
+    nullRow.pushBack(MysqlValue{true, String()});
+    nullRow.pushBack(MysqlValue{true, String()});
+    nullRow.pushBack(MysqlValue{true, String()});
+    res.rows.pushBack(nullRow);
+
+    assert res.getRowCount() == 2l;
+    assert res.getColumnIndex("name") == 1l;
+    assert res.getColumnIndex("missing") == -1l;
+    assert res.getLong(0l, "id") == 42l;
+    assert res.getLong(1l, 0l) == -7l;
+    assert res.getString(0l, "name") == "say \"hi\"\n";
+    assert res.isNull(1l, "name");
+    assert !res.isNull(0l, "name");
+    assert res.getBool(0l, "id");
+    assert res.getDouble(0l, "id") == 42.0;
+    assert idColumn.isInteger() && idColumn.isNumeric() && !idColumn.isBinary();
+    assert res.toJson() == "[{\"id\":42,\"name\":\"say \\\"hi\\\"\\n\",\"big\":\"9007199254740993\",\"doc\":{\"a\": [1, 2]}},{\"id\":-7,\"name\":null,\"big\":null,\"doc\":null}]";
+    return true;
+}
+
+#[test]
+f<bool> testMysqlValueConversions() {
+    const MysqlValue zero = MysqlValue{false, String("0")};
+    const MysqlValue negative = MysqlValue{false, String("-12")};
+    const MysqlValue decimal = MysqlValue{false, String("12.50")};
+    const MysqlValue nullValue = MysqlValue{true, String()};
+    const MysqlValue huge = MysqlValue{false, String("18446744073709551615")};
+    assert !zero.getBool();
+    assert negative.getBool();
+    assert negative.getLong() == -12l;
+    assert negative.getUnsignedLong() == 0l;
+    assert decimal.getDouble() == 12.5;
+    assert decimal.getBool();
+    assert !nullValue.getBool();
+    assert nullValue.getLong() == 0l;
+    assert huge.getUnsignedLong() == 18446744073709551615ul;
+    return true;
+}

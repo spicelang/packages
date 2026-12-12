@@ -1,0 +1,110 @@
+#![core.compiler.warnings.ignore]
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Symbolic names of MySQL error codes, as mysql2 (Node.js) and the MySQL documentation use them, e.g. ER_DUP_ENTRY.
+// Codes from 2000 on are client errors (CR_*), that this client reports itself.
+// https://dev.mysql.com/doc/mysql-errors/en/
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== Client error codes =====
+const unsigned int CR_UNKNOWN_ERROR = 2000u;
+const unsigned int CR_CONN_HOST_ERROR = 2003u;
+const unsigned int CR_UNKNOWN_HOST = 2005u;
+const unsigned int CR_SERVER_GONE_ERROR = 2006u;
+const unsigned int CR_SERVER_LOST = 2013u;
+const unsigned int CR_COMMANDS_OUT_OF_SYNC = 2014u;
+const unsigned int CR_SSL_CONNECTION_ERROR = 2026u;
+const unsigned int CR_MALFORMED_PACKET = 2027u;
+const unsigned int CR_PARAMS_NOT_BOUND = 2031u;
+const unsigned int CR_AUTH_PLUGIN_CANNOT_LOAD = 2059u;
+const unsigned int CR_AUTH_PLUGIN_ERR = 2061u;
+
+/**
+ * Returns the symbolic name of a MySQL server or client error code, e.g. "ER_DUP_ENTRY" for 1062, or "" if it is unknown
+ */
+public f<string> mysqlErrorNameOf(unsigned int code) {
+    switch code {
+        case 1007u: { return "ER_DB_CREATE_EXISTS"; }
+        case 1008u: { return "ER_DB_DROP_EXISTS"; }
+        case 1040u: { return "ER_CON_COUNT_ERROR"; }
+        case 1043u: { return "ER_HANDSHAKE_ERROR"; }
+        case 1044u: { return "ER_DBACCESS_DENIED_ERROR"; }
+        case 1045u: { return "ER_ACCESS_DENIED_ERROR"; }
+        case 1046u: { return "ER_NO_DB_ERROR"; }
+        case 1047u: { return "ER_UNKNOWN_COM_ERROR"; }
+        case 1048u: { return "ER_BAD_NULL_ERROR"; }
+        case 1049u: { return "ER_BAD_DB_ERROR"; }
+        case 1050u: { return "ER_TABLE_EXISTS_ERROR"; }
+        case 1051u: { return "ER_BAD_TABLE_ERROR"; }
+        case 1053u: { return "ER_SERVER_SHUTDOWN"; }
+        case 1054u: { return "ER_BAD_FIELD_ERROR"; }
+        case 1060u: { return "ER_DUP_FIELDNAME"; }
+        case 1061u: { return "ER_DUP_KEYNAME"; }
+        case 1062u: { return "ER_DUP_ENTRY"; }
+        case 1064u: { return "ER_PARSE_ERROR"; }
+        case 1065u: { return "ER_EMPTY_QUERY"; }
+        case 1091u: { return "ER_CANT_DROP_FIELD_OR_KEY"; }
+        case 1105u: { return "ER_UNKNOWN_ERROR"; }
+        case 1114u: { return "ER_RECORD_FILE_FULL"; }
+        case 1129u: { return "ER_HOST_IS_BLOCKED"; }
+        case 1130u: { return "ER_HOST_NOT_PRIVILEGED"; }
+        case 1136u: { return "ER_WRONG_VALUE_COUNT_ON_ROW"; }
+        case 1142u: { return "ER_TABLEACCESS_DENIED_ERROR"; }
+        case 1146u: { return "ER_NO_SUCH_TABLE"; }
+        case 1149u: { return "ER_SYNTAX_ERROR"; }
+        case 1153u: { return "ER_NET_PACKET_TOO_LARGE"; }
+        case 1203u: { return "ER_TOO_MANY_USER_CONNECTIONS"; }
+        case 1205u: { return "ER_LOCK_WAIT_TIMEOUT"; }
+        case 1210u: { return "ER_WRONG_ARGUMENTS"; }
+        case 1213u: { return "ER_LOCK_DEADLOCK"; }
+        case 1216u: { return "ER_NO_REFERENCED_ROW"; }
+        case 1217u: { return "ER_ROW_IS_REFERENCED"; }
+        case 1226u: { return "ER_USER_LIMIT_REACHED"; }
+        case 1227u: { return "ER_SPECIFIC_ACCESS_DENIED_ERROR"; }
+        case 1243u: { return "ER_UNKNOWN_STMT_HANDLER"; }
+        case 1251u: { return "ER_NOT_SUPPORTED_AUTH_MODE"; }
+        case 1264u: { return "ER_WARN_DATA_OUT_OF_RANGE"; }
+        case 1265u: { return "WARN_DATA_TRUNCATED"; }
+        case 1290u: { return "ER_OPTION_PREVENTS_STATEMENT"; }
+        case 1292u: { return "ER_TRUNCATED_WRONG_VALUE"; }
+        case 1295u: { return "ER_UNSUPPORTED_PS"; }
+        case 1317u: { return "ER_QUERY_INTERRUPTED"; }
+        case 1364u: { return "ER_NO_DEFAULT_FOR_FIELD"; }
+        case 1366u: { return "ER_TRUNCATED_WRONG_VALUE_FOR_FIELD"; }
+        case 1406u: { return "ER_DATA_TOO_LONG"; }
+        case 1451u: { return "ER_ROW_IS_REFERENCED_2"; }
+        case 1452u: { return "ER_NO_REFERENCED_ROW_2"; }
+        case 1461u: { return "ER_MAX_PREPARED_STMT_COUNT_REACHED"; }
+        case 1690u: { return "ER_DATA_OUT_OF_RANGE"; }
+        case 1792u: { return "ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION"; }
+        case 1836u: { return "ER_READ_ONLY_MODE"; }
+        case 3024u: { return "ER_QUERY_TIMEOUT"; }
+        case 3159u: { return "ER_SECURE_TRANSPORT_REQUIRED"; }
+        case 3572u: { return "ER_LOCK_NOWAIT"; }
+        case 3819u: { return "ER_CHECK_CONSTRAINT_VIOLATED"; }
+        case 4031u: { return "ER_CLIENT_INTERACTION_TIMEOUT"; }
+        case CR_UNKNOWN_ERROR: { return "CR_UNKNOWN_ERROR"; }
+        case CR_CONN_HOST_ERROR: { return "CR_CONN_HOST_ERROR"; }
+        case CR_UNKNOWN_HOST: { return "CR_UNKNOWN_HOST"; }
+        case CR_SERVER_GONE_ERROR: { return "CR_SERVER_GONE_ERROR"; }
+        case CR_SERVER_LOST: { return "CR_SERVER_LOST"; }
+        case CR_COMMANDS_OUT_OF_SYNC: { return "CR_COMMANDS_OUT_OF_SYNC"; }
+        case CR_SSL_CONNECTION_ERROR: { return "CR_SSL_CONNECTION_ERROR"; }
+        case CR_MALFORMED_PACKET: { return "CR_MALFORMED_PACKET"; }
+        case CR_PARAMS_NOT_BOUND: { return "CR_PARAMS_NOT_BOUND"; }
+        case CR_AUTH_PLUGIN_CANNOT_LOAD: { return "CR_AUTH_PLUGIN_CANNOT_LOAD"; }
+        case CR_AUTH_PLUGIN_ERR: { return "CR_AUTH_PLUGIN_ERR"; }
+        default: { return ""; }
+    }
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlErrorNames() {
+    assert mysqlErrorNameOf(1062u) == "ER_DUP_ENTRY";
+    assert mysqlErrorNameOf(1048u) == "ER_BAD_NULL_ERROR";
+    assert mysqlErrorNameOf(CR_SERVER_LOST) == "CR_SERVER_LOST";
+    assert mysqlErrorNameOf(1u) == "";
+    return true;
+}

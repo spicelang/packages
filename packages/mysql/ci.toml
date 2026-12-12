@@ -1,0 +1,4 @@
+# mysql-test.spice imports the entry file, so its tests run those of the whole package. Its integration tests need the
+# MySQL server of the `mysql` setup step
+setup = ["mysql"]
+tests = ["mysql-test.spice"]

@@ -23,6 +23,11 @@
       - any-glob-to-any-file:
           - 'packages/manifest/**/*'
 
+'mysql':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/mysql/**/*'
+
 'semver':
   - changed-files:
       - any-glob-to-any-file:

@@ -1,0 +1,714 @@
+// Std imports
+import "std/data/vector";
+import "std/os/env";
+import "std/os/mutex";
+import "std/os/thread";
+
+// Own imports
+import "mysql";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Integration tests against a real server. They run only if MYSQL_TEST_HOST is set and are skipped otherwise; CI starts
+// a MySQL server for them (see the `mysql` setup step of .github/workflows/ci.yml). This file imports the entry file,
+// so `spice test mysql-test.spice` runs the unit tests of the whole package as well.
+//
+//   MYSQL_TEST_HOST, MYSQL_TEST_PORT (default 3306)          Server
+//   MYSQL_TEST_USER, MYSQL_TEST_PASSWORD, MYSQL_TEST_DATABASE  Account for the tests, with all rights on the database
+//   MYSQL_TEST_ROOT_PASSWORD (optional)                       Password of root, for the tests of the full authentication
+//                                                             of caching_sha2_password (they flush the password cache)
+//   MYSQL_TEST_CA_FILE (optional)                             CA of the certificate of the server, for VERIFY_CA
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Value of an env var, or the fallback if it is not set
+ */
+f<String> testEnv(string name, string fallback = "") {
+    Result<string> value = getEnv(name);
+    return value.isOk() ? String(value.unwrap()) : String(fallback);
+}
+
+/**
+ * Checks if the integration tests run, and says that they are skipped otherwise
+ */
+f<bool> integrationEnabled() {
+    if testEnv("MYSQL_TEST_HOST").isEmpty() {
+        printf("MYSQL_TEST_HOST is not set, skipping the integration test\n");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Options for the test account
+ */
+f<MysqlOptions> testOptions() {
+    MysqlOptions options = MysqlOptions();
+    options.host = testEnv("MYSQL_TEST_HOST");
+    const String port = testEnv("MYSQL_TEST_PORT", "3306");
+    unsigned short portNumber = 0s;
+    for unsigned long i = 0l; i < port.getLength(); i++ {
+        portNumber = portNumber * 10s + cast<unsigned short>(cast<int>(port[i]) - cast<int>('0'));
+    }
+    options.port = portNumber;
+    options.user = testEnv("MYSQL_TEST_USER", "root");
+    options.password = testEnv("MYSQL_TEST_PASSWORD");
+    options.database = testEnv("MYSQL_TEST_DATABASE");
+    options.timeoutMillis = 20000l;
+    return options;
+}
+
+/**
+ * Prints the details of a failed call
+ */
+p printFailure(const MysqlConnection& conn, string what) {
+    printf("%s failed: %d (%s) %s\n", what, conn.lastError.code, conn.lastError.sqlState.getRaw(), conn.lastError.message.getRaw());
+}
+
+/**
+ * Opens a connection with the test options, or panics
+ */
+f<MysqlConnection> openTestConnection(const MysqlOptions& options) {
+    MysqlConnection conn = MysqlConnection();
+    Result<bool> connected = conn.connect(options);
+    if connected.isErr() {
+        printFailure(conn, "connect");
+        panic(Error("Could not connect to the test server"));
+    }
+    return conn;
+}
+
+/**
+ * Runs a statement, or panics
+ */
+f<MysqlResult> mustQuery(MysqlConnection& conn, const String& sql) {
+    Result<MysqlResult> queried = conn.query(sql);
+    if queried.isErr() {
+        printFailure(conn, sql.getRaw());
+        panic(Error("A statement of the test failed"));
+    }
+    return queried.unwrap();
+}
+
+f<MysqlResult> mustQuery(MysqlConnection& conn, string sql) {
+    return mustQuery(conn, String(sql));
+}
+
+f<bool> isMariaDb(const MysqlConnection& conn) {
+    return conn.serverVersion.contains("MariaDB");
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlIntegrationConnectAndQuery() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection conn = openTestConnection(testOptions());
+    assert conn.isConnected();
+    assert !conn.serverVersion.isEmpty();
+    assert conn.connectionId > 0l;
+    const MysqlResult selected = mustQuery(conn, "SELECT 1 AS one, 'two' AS two, NULL AS nothing, 2.50 AS price, -3 AS negative");
+    assert selected.hasResultSet;
+    assert selected.getRowCount() == 1l;
+    assert selected.getColumnCount() == 5l;
+    assert selected.getLong(0l, "one") == 1l;
+    assert selected.getString(0l, "two") == "two";
+    assert selected.isNull(0l, "nothing");
+    assert selected.getString(0l, "price") == "2.50";
+    assert selected.getLong(0l, "negative") == -3l;
+    assert selected.toJson() == "[{\"one\":1,\"two\":\"two\",\"nothing\":null,\"price\":2.50,\"negative\":-3}]";
+    // A statement without rows
+    const MysqlResult set = mustQuery(conn, "SET @spice_test = 1");
+    assert !set.hasResultSet;
+    // An empty result set
+    const MysqlResult empty = mustQuery(conn, "SELECT 1 FROM DUAL WHERE FALSE");
+    assert empty.hasResultSet;
+    assert empty.getRowCount() == 0l;
+    assert conn.ping().isOk();
+    conn.close();
+    assert !conn.isConnected();
+    // Calls on a closed connection fail cleanly
+    assert conn.query("SELECT 1").isErr();
+    assert conn.lastError.code == CR_SERVER_GONE_ERROR;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationTypesInBothProtocols() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_mysql_types");
+    mustQuery(conn, "CREATE TABLE spice_mysql_types (id INT AUTO_INCREMENT PRIMARY KEY, ti TINYINT, tu TINYINT UNSIGNED, " +
+        "si SMALLINT, mi MEDIUMINT, i INT, bi BIGINT, bu BIGINT UNSIGNED, f FLOAT, d DOUBLE, de DECIMAL(10,3), " +
+        "dt DATE, tm TIME(3), dtm DATETIME(6), ts TIMESTAMP NULL, y YEAR, c CHAR(3), vc VARCHAR(100), tx TEXT, " +
+        "vb VARBINARY(16), bl BLOB, bt BIT(10), en ENUM('a','b'), st SET('x','y'), js JSON, n INT NULL, ok BOOL)");
+    const String insertSql = "INSERT INTO spice_mysql_types (ti, tu, si, mi, i, bi, bu, f, d, de, dt, tm, dtm, ts, y, c, vc, tx, vb, bl, bt, en, st, js, n, ok) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, b'1010101010', ?, ?, ?, ?, ?)";
+    String binary = String();
+    binary.append('\0');
+    binary.append(cast<char>(0xFF));
+    binary.append('\'');
+    binary.append('\\');
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam(-128));
+    params.pushBack(MysqlParam(255));
+    params.pushBack(MysqlParam(-32768));
+    params.pushBack(MysqlParam(-8388608));
+    params.pushBack(MysqlParam(-2147483647 - 1));
+    params.pushBack(MysqlParam(-9223372036854775807l - 1l));
+    params.pushBack(mysqlUnsigned(18446744073709551615ul));
+    params.pushBack(MysqlParam(3.14));
+    params.pushBack(MysqlParam(0.1));
+    params.pushBack(MysqlParam("-1234.5"));
+    params.pushBack(MysqlParam("2026-12-12"));
+    params.pushBack(MysqlParam("-838:59:58.125"));
+    params.pushBack(MysqlParam("2026-12-12 08:05:09.000120"));
+    params.pushBack(MysqlParam("2026-01-02 03:04:05"));
+    params.pushBack(MysqlParam(2026));
+    params.pushBack(MysqlParam("ab"));
+    params.pushBack(MysqlParam("it's \"quoted\" \\ and 🌶️ spicy"));
+    String control = String("line 1\nline 2\r\n\ttab");
+    control.append(cast<char>(0x1A));
+    params.pushBack(MysqlParam(control));
+    params.pushBack(mysqlBlob(binary));
+    params.pushBack(mysqlBlob(binary));
+    params.pushBack(MysqlParam("b"));
+    params.pushBack(MysqlParam("x,y"));
+    params.pushBack(MysqlParam("{\"spice\": [1, 2.5, \"hot\"]}"));
+    params.pushBack(mysqlNull());
+    params.pushBack(MysqlParam(true));
+
+    // Once with client-side substitution, once as prepared statement
+    Result<MysqlResult> inserted = conn.query(insertSql, params);
+    if inserted.isErr() { printFailure(conn, "insert (text)"); }
+    assert inserted.isOk();
+    assert inserted.unwrap().affectedRows == 1l;
+    assert inserted.unwrap().insertId == 1l;
+    Result<MysqlResult> executed = conn.execute(insertSql, params);
+    if executed.isErr() { printFailure(conn, "insert (prepared)"); }
+    assert executed.isOk();
+    assert executed.unwrap().insertId == 2l;
+
+    // Both rows are the same, read with both protocols
+    const MysqlResult textRows = mustQuery(conn, "SELECT * FROM spice_mysql_types ORDER BY id");
+    Result<MysqlResult> binaryResult = conn.execute("SELECT * FROM spice_mysql_types ORDER BY id", Vector<MysqlParam>());
+    if binaryResult.isErr() { printFailure(conn, "select (prepared)"); }
+    assert binaryResult.isOk();
+    const MysqlResult& binaryRows = binaryResult.unwrap();
+    assert textRows.getRowCount() == 2l;
+    assert binaryRows.getRowCount() == 2l;
+    assert binaryRows.getColumnCount() == textRows.getColumnCount();
+    for unsigned long row = 0l; row < 2l; row++ {
+        for unsigned long column = 1l; column < textRows.getColumnCount(); column++ {
+            const MysqlColumn& textColumn = textRows.columns.get(column);
+            const MysqlValue& textValue = textRows.getValue(row, column);
+            const MysqlValue& binaryValue = binaryRows.getValue(row, column);
+            // Except for FLOAT, which the text protocol rounds to 6 digits, the server and the client format the same
+            if textColumn.columnType != MYSQL_TYPE_FLOAT && (textValue.isNull != binaryValue.isNull || textValue.text != binaryValue.text) {
+                printf("Column %s of row %d differs: text '%s', binary '%s'\n", textColumn.name.getRaw(), row, textValue.text.getRaw(), binaryValue.text.getRaw());
+                assert false;
+            }
+        }
+    }
+    for unsigned long row = 0l; row < 2l; row++ {
+        assert textRows.getLong(row, "ti") == -128l;
+        assert textRows.getLong(row, "tu") == 255l;
+        assert textRows.getLong(row, "bi") == -9223372036854775807l - 1l;
+        assert textRows.getString(row, "bu") == "18446744073709551615";
+        assert binaryRows.getString(row, "f") == "3.14";
+        assert textRows.getDouble(row, "f") > 3.139 && textRows.getDouble(row, "f") < 3.141;
+        assert textRows.getString(row, "d") == "0.1";
+        assert textRows.getString(row, "de") == "-1234.500";
+        assert textRows.getString(row, "dt") == "2026-12-12";
+        assert textRows.getString(row, "tm") == "-838:59:58.125";
+        assert textRows.getString(row, "dtm") == "2026-12-12 08:05:09.000120";
+        assert textRows.getString(row, "ts") == "2026-01-02 03:04:05";
+        assert textRows.getLong(row, "y") == 2026l;
+        assert textRows.getString(row, "vc") == "it's \"quoted\" \\ and 🌶️ spicy";
+        assert textRows.getString(row, "tx") == control;
+        assert textRows.getString(row, "vb") == binary;
+        assert textRows.getString(row, "bl") == binary;
+        assert textRows.getString(row, "en") == "b";
+        assert textRows.getString(row, "st") == "x,y";
+        assert textRows.isNull(row, "n");
+        assert textRows.getBool(row, "ok");
+        const MysqlColumn& vbColumn = textRows.columns.get(cast<unsigned long>(textRows.getColumnIndex("vb")));
+        assert vbColumn.isBinary();
+        const MysqlColumn& idColumn = textRows.columns.get(0l);
+        assert idColumn.isInteger();
+        assert (idColumn.flags & MYSQL_PRI_KEY_FLAG) != 0u;
+        assert (idColumn.flags & MYSQL_AUTO_INCREMENT_FLAG) != 0u;
+        const MysqlColumn& buColumn = textRows.columns.get(cast<unsigned long>(textRows.getColumnIndex("bu")));
+        assert buColumn.isUnsigned();
+    }
+    mustQuery(conn, "DROP TABLE spice_mysql_types");
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationErrors() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_mysql_errors");
+    mustQuery(conn, "CREATE TABLE spice_mysql_errors (name VARCHAR(20) NOT NULL PRIMARY KEY)");
+    mustQuery(conn, "INSERT INTO spice_mysql_errors VALUES ('taken')");
+    // Duplicate key
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam("taken"));
+    Result<MysqlResult> duplicate = conn.query("INSERT INTO spice_mysql_errors VALUES (?)", params);
+    assert duplicate.isErr();
+    assert cast<int>(duplicate.getErr().getCode()) == 1062;
+    assert conn.lastError.code == 1062u;
+    assert conn.lastError.sqlState == "23000";
+    assert isRawEqual(conn.lastError.getName(), "ER_DUP_ENTRY");
+    assert conn.lastError.message.contains("taken");
+    // The same as prepared statement
+    Result<MysqlResult> duplicatePrepared = conn.execute("INSERT INTO spice_mysql_errors VALUES (?)", params);
+    assert duplicatePrepared.isErr();
+    assert conn.lastError.code == 1062u;
+    // NOT NULL
+    Vector<MysqlParam> nullParams = Vector<MysqlParam>();
+    nullParams.pushBack(mysqlNull());
+    assert conn.query("INSERT INTO spice_mysql_errors VALUES (?)", nullParams).isErr();
+    assert isRawEqual(conn.lastError.getName(), "ER_BAD_NULL_ERROR");
+    // Syntax error and unknown table
+    assert conn.query("SELEKT 1").isErr();
+    assert conn.lastError.code == 1064u;
+    assert conn.query("SELECT * FROM spice_mysql_does_not_exist").isErr();
+    assert isRawEqual(conn.lastError.getName(), "ER_NO_SUCH_TABLE");
+    assert conn.prepare("SELECT * FROM spice_mysql_does_not_exist").isErr();
+    // Wrong number of parameters
+    assert conn.query("SELECT ?, ?", params).isErr();
+    assert conn.lastError.code == CR_PARAMS_NOT_BOUND;
+    assert conn.execute("SELECT ?, ?", params).isErr();
+    assert conn.lastError.code == CR_PARAMS_NOT_BOUND;
+    // The connection is still usable, and a successful call clears the error
+    assert conn.isConnected();
+    const MysqlResult count = mustQuery(conn, "SELECT COUNT(*) AS n FROM spice_mysql_errors");
+    assert count.getLong(0l, "n") == 1l;
+    assert !conn.lastError.isSet();
+    mustQuery(conn, "DROP TABLE spice_mysql_errors");
+    conn.close();
+
+    // Wrong password
+    MysqlOptions wrong = testOptions();
+    wrong.password = String("definitely-wrong");
+    MysqlConnection denied = MysqlConnection();
+    assert denied.connect(wrong).isErr();
+    assert isRawEqual(denied.lastError.getName(), "ER_ACCESS_DENIED_ERROR");
+    assert !denied.isConnected();
+
+    // Unknown database
+    MysqlOptions unknownDb = testOptions();
+    unknownDb.database = String("spice_mysql_no_such_database");
+    MysqlConnection noDb = MysqlConnection();
+    assert noDb.connect(unknownDb).isErr();
+    assert noDb.lastError.code == 1044u || noDb.lastError.code == 1049u;
+
+    // Nobody listening
+    MysqlOptions nowhere = testOptions();
+    nowhere.host = String("127.0.0.1");
+    nowhere.port = 1s;
+    MysqlConnection unreachable = MysqlConnection();
+    assert unreachable.connect(nowhere).isErr();
+    assert unreachable.lastError.code == CR_CONN_HOST_ERROR;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationMultipleStatementsAndTransactions() {
+    if !integrationEnabled() { return true; }
+    MysqlOptions options = testOptions();
+    options.multipleStatements = true;
+    MysqlConnection conn = openTestConnection(options);
+    // A migration-like script
+    Result<Vector<MysqlResult>> script = conn.queryAll(
+        "DROP TABLE IF EXISTS spice_mysql_tx;\n" +
+        "CREATE TABLE spice_mysql_tx (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10)) ENGINE=InnoDB;\n" +
+        "-- a comment; with a semicolon\n" +
+        "INSERT INTO spice_mysql_tx (v) VALUES ('a'), ('b');\n" +
+        "SELECT v FROM spice_mysql_tx ORDER BY id");
+    if script.isErr() { printFailure(conn, "script"); }
+    assert script.isOk();
+    const Vector<MysqlResult>& results = script.unwrap();
+    assert results.getSize() == 4l;
+    const MysqlResult& insertResult = results.get(2l);
+    assert insertResult.affectedRows == 2l;
+    const MysqlResult& selectResult = results.get(3l);
+    assert selectResult.getRowCount() == 2l;
+    assert selectResult.getString(1l, "v") == "b";
+    // `query` returns the first result and fails if a later statement fails
+    const MysqlResult first = mustQuery(conn, "SELECT 1 AS a; SELECT 2 AS b");
+    assert first.getLong(0l, "a") == 1l;
+    assert conn.query("SELECT 1; SELEKT 2; SELECT 3").isErr();
+    assert conn.lastError.code == 1064u;
+    assert mustQuery(conn, "SELECT 4 AS four").getLong(0l, 0l) == 4l;
+
+    // Rollback
+    assert conn.begin().isOk();
+    assert conn.isInTransaction();
+    mustQuery(conn, "INSERT INTO spice_mysql_tx (v) VALUES ('c')");
+    assert conn.rollback().isOk();
+    assert !conn.isInTransaction();
+    assert mustQuery(conn, "SELECT COUNT(*) FROM spice_mysql_tx").getLong(0l, 0l) == 2l;
+    // Commit
+    assert conn.begin().isOk();
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam("d"));
+    Result<MysqlResult> inserted = conn.execute("INSERT INTO spice_mysql_tx (v) VALUES (?)", params);
+    assert inserted.isOk();
+    assert inserted.unwrap().insertId == 4l; // 3 was used by the rolled back insert
+    assert conn.commit().isOk();
+    assert mustQuery(conn, "SELECT COUNT(*) FROM spice_mysql_tx").getLong(0l, 0l) == 3l;
+
+    // Affected rows: changed rows by default
+    const MysqlResult unchanged = mustQuery(conn, "UPDATE spice_mysql_tx SET v = 'd' WHERE v = 'd'");
+    assert unchanged.affectedRows == 0l;
+    conn.close();
+    // ... or the matched ones with foundRows
+    options.foundRows = true;
+    MysqlConnection found = openTestConnection(options);
+    const MysqlResult matched = mustQuery(found, "UPDATE spice_mysql_tx SET v = 'd' WHERE v = 'd'");
+    assert matched.affectedRows == 1l;
+    mustQuery(found, "DROP TABLE spice_mysql_tx");
+    found.close();
+
+    // Without multipleStatements, several statements are a syntax error
+    MysqlConnection single = openTestConnection(testOptions());
+    assert single.query("SELECT 1; SELECT 2").isErr();
+    single.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationSessionCommands() {
+    if !integrationEnabled() { return true; }
+    MysqlOptions options = testOptions();
+    // Like Spice Rack: every timestamp is UTC
+    options.addInitCommand("SET time_zone = '+00:00', SESSION group_concat_max_len = 65536");
+    MysqlConnection conn = openTestConnection(options);
+    const MysqlResult session = mustQuery(conn, "SELECT @@session.time_zone AS tz, @@session.group_concat_max_len AS len, DATABASE() AS db");
+    assert session.getString(0l, "tz") == "+00:00";
+    assert session.getLong(0l, "len") == 65536l;
+    assert session.getString(0l, "db") == options.database;
+    // Reset the session: variables are gone, the init commands run again
+    mustQuery(conn, "SET @spice_var = 5, time_zone = '+02:00'");
+    assert conn.resetSession().isOk();
+    const MysqlResult reset = mustQuery(conn, "SELECT @spice_var AS v, @@session.time_zone AS tz");
+    assert reset.isNull(0l, "v");
+    assert reset.getString(0l, "tz") == "+00:00";
+    // Change the database
+    assert conn.selectDatabase(String("information_schema")).isOk();
+    assert mustQuery(conn, "SELECT DATABASE()").getString(0l, 0l) == "information_schema";
+    assert conn.selectDatabase(String("spice_mysql_no_such_database")).isErr();
+    // A prepared statement, executed several times
+    Result<MysqlStatement> prepared = conn.prepare("SELECT ? + 1 AS next, ? AS label");
+    assert prepared.isOk();
+    const MysqlStatement& statement = prepared.unwrap();
+    assert statement.paramCount == 2u;
+    for long i = 0l; i < 3l; i++ {
+        Vector<MysqlParam> params = Vector<MysqlParam>();
+        params.pushBack(MysqlParam(i));
+        params.pushBack(MysqlParam("label"));
+        Result<MysqlResult> executed = conn.executeStatement(statement, params);
+        assert executed.isOk();
+        assert executed.unwrap().getLong(0l, "next") == i + 1l;
+        assert executed.unwrap().getString(0l, "label") == "label";
+    }
+    assert conn.closeStatement(statement).isOk();
+    // Unicode
+    const MysqlResult unicode = mustQuery(conn, "SELECT '🌶️ Grüße 你好' AS s, CHAR_LENGTH('🌶️ Grüße 你好') AS n");
+    assert unicode.getString(0l, "s") == "🌶️ Grüße 你好";
+    assert unicode.getLong(0l, "n") == 11l;
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationNoBackslashEscapes() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection conn = openTestConnection(testOptions());
+    mustQuery(conn, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')");
+    assert conn.hasNoBackslashEscapes();
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam("back\\slash 'quote' ?"));
+    const String formatted = conn.format(String("SELECT ? AS v"), params).unwrap();
+    assert formatted == "SELECT 'back\\slash ''quote'' ?' AS v";
+    Result<MysqlResult> selected = conn.query("SELECT ? AS v", params);
+    assert selected.isOk();
+    assert selected.unwrap().getString(0l, "v") == "back\\slash 'quote' ?";
+    mustQuery(conn, "SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+    assert !conn.hasNoBackslashEscapes();
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationLargePackets() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection conn = openTestConnection(testOptions());
+    const long maxPacket = mustQuery(conn, "SELECT @@max_allowed_packet").getLong(0l, 0l);
+    // 16 MiB + 100 bytes: more than one packet in both directions (the SQL text of the hex literal is twice as long)
+    const unsigned long size = 16777315l;
+    if maxPacket < 40000000l {
+        printf("max_allowed_packet is too small, skipping the large packet test\n");
+        conn.close();
+        return true;
+    }
+    String big = String();
+    big.reserve(size);
+    for unsigned long i = 0l; i < size; i++ {
+        big.append(cast<char>(cast<int>('a') + cast<int>(i % 26l)));
+    }
+    mustQuery(conn, "DROP TABLE IF EXISTS spice_mysql_large");
+    mustQuery(conn, "CREATE TABLE spice_mysql_large (id INT PRIMARY KEY, data LONGBLOB)");
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam(1));
+    params.pushBack(mysqlBlob(big));
+    assert conn.query("INSERT INTO spice_mysql_large VALUES (?, ?)", params).isOk();
+    Vector<MysqlParam> prepared = Vector<MysqlParam>();
+    prepared.pushBack(MysqlParam(2));
+    prepared.pushBack(MysqlParam(big));
+    assert conn.execute("INSERT INTO spice_mysql_large VALUES (?, ?)", prepared).isOk();
+    const MysqlResult textRows = mustQuery(conn, "SELECT id, data FROM spice_mysql_large ORDER BY id");
+    assert textRows.getRowCount() == 2l;
+    assert textRows.getString(0l, "data") == big;
+    assert textRows.getString(1l, "data") == big;
+    Result<MysqlResult> missingParam = conn.execute("SELECT data FROM spice_mysql_large WHERE id = ?", Vector<MysqlParam>());
+    assert missingParam.isErr();
+    Vector<MysqlParam> idParam = Vector<MysqlParam>();
+    idParam.pushBack(MysqlParam(2));
+    Result<MysqlResult> binaryRow = conn.execute("SELECT data FROM spice_mysql_large WHERE id = ?", idParam);
+    assert binaryRow.isOk();
+    assert binaryRow.unwrap().getString(0l, 0l) == big;
+    mustQuery(conn, "DROP TABLE spice_mysql_large");
+    conn.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationTls() {
+    if !integrationEnabled() { return true; }
+    MysqlOptions required = testOptions();
+    required.sslMode = MysqlSslMode::REQUIRED;
+    MysqlConnection secure = MysqlConnection();
+    Result<bool> connected = secure.connect(required);
+    if connected.isErr() {
+        // A server without TLS can only be refused
+        assert secure.lastError.code == CR_SSL_CONNECTION_ERROR;
+        printf("The server does not support TLS, skipping the TLS test\n");
+        return true;
+    }
+    assert secure.secure;
+    const MysqlResult cipher = mustQuery(secure, "SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+    assert !cipher.getString(0l, 1l).isEmpty();
+    secure.close();
+    MysqlOptions disabled = testOptions();
+    disabled.sslMode = MysqlSslMode::DISABLED;
+    MysqlConnection plain = openTestConnection(disabled);
+    assert !plain.secure;
+    plain.close();
+    // The test server has a self-signed certificate, that the CAs of the system do not trust
+    MysqlOptions verify = testOptions();
+    verify.sslMode = MysqlSslMode::VERIFY_IDENTITY;
+    MysqlConnection verified = MysqlConnection();
+    assert verified.connect(verify).isErr();
+    assert verified.lastError.code == CR_SSL_CONNECTION_ERROR;
+    // ... but its own CA does
+    const String caFile = testEnv("MYSQL_TEST_CA_FILE");
+    if !caFile.isEmpty() {
+        MysqlOptions verifyCa = testOptions();
+        verifyCa.sslMode = MysqlSslMode::VERIFY_CA;
+        verifyCa.sslCaFile = caFile;
+        MysqlConnection withCa = MysqlConnection();
+        Result<bool> caConnected = withCa.connect(verifyCa);
+        if caConnected.isErr() { printFailure(withCa, "connect with VERIFY_CA"); }
+        assert caConnected.isOk();
+        assert withCa.secure;
+        withCa.close();
+    }
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationFullAuthentication() {
+    if !integrationEnabled() { return true; }
+    const String rootPassword = testEnv("MYSQL_TEST_ROOT_PASSWORD");
+    if rootPassword.isEmpty() {
+        printf("MYSQL_TEST_ROOT_PASSWORD is not set, skipping the full authentication test\n");
+        return true;
+    }
+    MysqlOptions rootOptions = testOptions();
+    rootOptions.user = String("root");
+    rootOptions.password = rootPassword;
+    rootOptions.database = String();
+    MysqlConnection root = openTestConnection(rootOptions);
+    if isMariaDb(root) {
+        printf("MariaDB has no caching_sha2_password, skipping the full authentication test\n");
+        root.close();
+        return true;
+    }
+    MysqlOptions plain = testOptions();
+    plain.sslMode = MysqlSslMode::DISABLED;
+    // Without the cached password hash, the server needs the password itself, which is not sent over a plain connection
+    mustQuery(root, "FLUSH PRIVILEGES");
+    MysqlConnection refused = MysqlConnection();
+    assert refused.connect(plain).isErr();
+    assert refused.lastError.code == CR_AUTH_PLUGIN_ERR;
+    // ... unless it is encrypted with the public key of the server
+    plain.allowPublicKeyRetrieval = true;
+    mustQuery(root, "FLUSH PRIVILEGES");
+    MysqlConnection rsa = MysqlConnection();
+    Result<bool> rsaConnected = rsa.connect(plain);
+    if rsaConnected.isErr() { printFailure(rsa, "connect with public key retrieval"); }
+    assert rsaConnected.isOk();
+    assert !rsa.secure;
+    assert isRawEqual(rsa.authPlugin.getRaw(), "caching_sha2_password");
+    rsa.close();
+    // ... or sent over TLS
+    MysqlOptions tls = testOptions();
+    tls.sslMode = MysqlSslMode::REQUIRED;
+    mustQuery(root, "FLUSH PRIVILEGES");
+    MysqlConnection secure = MysqlConnection();
+    Result<bool> tlsConnected = secure.connect(tls);
+    if tlsConnected.isErr() { printFailure(secure, "connect over TLS"); }
+    assert tlsConnected.isOk();
+    secure.close();
+    // Now the hash is cached and the fast path works without TLS
+    plain.allowPublicKeyRetrieval = false;
+    MysqlConnection fast = openTestConnection(plain);
+    fast.close();
+
+    // A user without password, and one with sha256_password if the server still has it
+    mustQuery(root, "DROP USER IF EXISTS 'spice_nopw'@'%'");
+    mustQuery(root, "CREATE USER 'spice_nopw'@'%' IDENTIFIED BY ''");
+    MysqlOptions noPassword = testOptions();
+    noPassword.user = String("spice_nopw");
+    noPassword.password = String();
+    noPassword.database = String();
+    noPassword.sslMode = MysqlSslMode::DISABLED;
+    MysqlConnection noPasswordConn = openTestConnection(noPassword);
+    noPasswordConn.close();
+    mustQuery(root, "DROP USER 'spice_nopw'@'%'");
+    mustQuery(root, "DROP USER IF EXISTS 'spice_sha256'@'%'");
+    if root.query("CREATE USER 'spice_sha256'@'%' IDENTIFIED WITH sha256_password BY 'sha-pw'").isOk() {
+        MysqlOptions sha256 = testOptions();
+        sha256.user = String("spice_sha256");
+        sha256.password = String("sha-pw");
+        sha256.database = String();
+        sha256.sslMode = MysqlSslMode::DISABLED;
+        sha256.allowPublicKeyRetrieval = true;
+        MysqlConnection sha256Rsa = openTestConnection(sha256);
+        assert isRawEqual(sha256Rsa.authPlugin.getRaw(), "sha256_password");
+        sha256Rsa.close();
+        sha256.sslMode = MysqlSslMode::REQUIRED;
+        sha256.allowPublicKeyRetrieval = false;
+        MysqlConnection sha256Tls = openTestConnection(sha256);
+        sha256Tls.close();
+        mustQuery(root, "DROP USER 'spice_sha256'@'%'");
+    }
+    root.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationLostConnection() {
+    if !integrationEnabled() { return true; }
+    MysqlConnection victim = openTestConnection(testOptions());
+    MysqlConnection killer = openTestConnection(testOptions());
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam(cast<long>(victim.connectionId)));
+    assert killer.query("KILL ?", params).isOk();
+    killer.close();
+    Result<MysqlResult> afterKill = victim.query("SELECT 1");
+    assert afterKill.isErr();
+    assert !victim.isConnected();
+    // Closing a lost connection is fine, and it can connect again
+    victim.close();
+    assert victim.connect(testOptions()).isOk();
+    assert mustQuery(victim, "SELECT 1").getLong(0l, 0l) == 1l;
+    victim.close();
+    return true;
+}
+
+#[test]
+f<bool> testMysqlIntegrationPool() {
+    if !integrationEnabled() { return true; }
+    MysqlPool pool = MysqlPool(testOptions(), 2l);
+    MysqlConnection first = MysqlConnection();
+    MysqlConnection second = MysqlConnection();
+    assert pool.acquire(first).isOk();
+    assert pool.acquire(second).isOk();
+    assert pool.getOpenCount() == 2l;
+    assert first.connectionId != second.connectionId;
+    const unsigned long firstId = first.connectionId;
+    pool.release(first);
+    assert !first.isConnected();
+    assert pool.getIdleCount() == 1l;
+    // The idle connection is reused
+    MysqlConnection third = MysqlConnection();
+    assert pool.acquire(third).isOk();
+    assert third.connectionId == firstId;
+    assert mustQuery(third, "SELECT 1").getLong(0l, 0l) == 1l;
+    // A connection with an open transaction is not reused
+    assert third.begin().isOk();
+    pool.release(third);
+    assert pool.getOpenCount() == 1l;
+    assert pool.getIdleCount() == 0l;
+    pool.release(second);
+    assert pool.getIdleCount() == 1l;
+    // A connection, that the server closed meanwhile, is replaced
+    MysqlConnection killer = openTestConnection(testOptions());
+    MysqlConnection idle = MysqlConnection();
+    assert pool.acquire(idle).isOk();
+    const unsigned long idleId = idle.connectionId;
+    pool.release(idle);
+    Vector<MysqlParam> params = Vector<MysqlParam>();
+    params.pushBack(MysqlParam(cast<long>(idleId)));
+    assert killer.query("KILL ?", params).isOk();
+    killer.close();
+    pool.pingAfterIdleMillis = 0l;
+    MysqlConnection replaced = MysqlConnection();
+    assert pool.acquire(replaced).isOk();
+    assert replaced.connectionId != idleId;
+    assert mustQuery(replaced, "SELECT 1").getLong(0l, 0l) == 1l;
+    pool.release(replaced);
+
+    // Several threads share the pool, more threads than connections
+    Mutex counterMutex = Mutex();
+    int successes = 0;
+    MysqlPool* poolPtr = &pool;
+    Vector<Thread> threads = Vector<Thread>();
+    for int t = 0; t < 4; t++ {
+        threads.pushBack(Thread(p() {
+            for int i = 0; i < 10; i++ {
+                MysqlConnection conn = MysqlConnection();
+                if poolPtr.acquire(conn).isOk() {
+                    Result<MysqlResult> selected = conn.query("SELECT SLEEP(0.01) AS s, CONNECTION_ID() AS id");
+                    poolPtr.release(conn);
+                    if selected.isOk() {
+                        counterMutex.acquire();
+                        successes++;
+                        counterMutex.release();
+                    }
+                }
+            }
+        }));
+    }
+    for unsigned long t = 0l; t < threads.getSize(); t++ {
+        Thread& thread = threads.get(t);
+        assert thread.run().isOk();
+    }
+    for unsigned long t = 0l; t < threads.getSize(); t++ {
+        Thread& thread = threads.get(t);
+        assert thread.join().isOk();
+    }
+    assert successes == 40;
+    assert pool.getOpenCount() <= 2l;
+
+    pool.close();
+    assert pool.getOpenCount() == 0l;
+    MysqlConnection afterClose = MysqlConnection();
+    assert pool.acquire(afterClose).isErr();
+    return true;
+}

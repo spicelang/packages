@@ -1,0 +1,436 @@
+#![core.compiler.warnings.ignore]
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Encoding and decoding of the payloads of the MySQL client/server protocol: fixed-length little-endian integers,
+// length-encoded integers and strings, and the constants of the protocol. Payloads are kept in a String, which is
+// binary-safe as long as it is only appended to with an explicit length or char by char.
+// No I/O happens here, see mysql.spice for the connection.
+// https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_data_types.html
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== Capability flags =====
+public const unsigned long CLIENT_LONG_PASSWORD = 0x1l;
+public const unsigned long CLIENT_FOUND_ROWS = 0x2l;
+public const unsigned long CLIENT_LONG_FLAG = 0x4l;
+public const unsigned long CLIENT_CONNECT_WITH_DB = 0x8l;
+public const unsigned long CLIENT_LOCAL_FILES = 0x80l;
+public const unsigned long CLIENT_PROTOCOL_41 = 0x200l;
+public const unsigned long CLIENT_SSL = 0x800l;
+public const unsigned long CLIENT_TRANSACTIONS = 0x2000l;
+public const unsigned long CLIENT_SECURE_CONNECTION = 0x8000l;
+public const unsigned long CLIENT_MULTI_STATEMENTS = 0x10000l;
+public const unsigned long CLIENT_MULTI_RESULTS = 0x20000l;
+public const unsigned long CLIENT_PS_MULTI_RESULTS = 0x40000l;
+public const unsigned long CLIENT_PLUGIN_AUTH = 0x80000l;
+public const unsigned long CLIENT_CONNECT_ATTRS = 0x100000l;
+public const unsigned long CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA = 0x200000l;
+public const unsigned long CLIENT_DEPRECATE_EOF = 0x1000000l;
+
+// ===== Server status flags =====
+public const unsigned int SERVER_STATUS_IN_TRANS = 0x1u;
+public const unsigned int SERVER_STATUS_AUTOCOMMIT = 0x2u;
+public const unsigned int SERVER_MORE_RESULTS_EXISTS = 0x8u;
+public const unsigned int SERVER_STATUS_NO_BACKSLASH_ESCAPES = 0x200u;
+
+// ===== Commands =====
+public const unsigned int COM_QUIT = 0x01u;
+public const unsigned int COM_INIT_DB = 0x02u;
+public const unsigned int COM_QUERY = 0x03u;
+public const unsigned int COM_PING = 0x0Eu;
+public const unsigned int COM_STMT_PREPARE = 0x16u;
+public const unsigned int COM_STMT_EXECUTE = 0x17u;
+public const unsigned int COM_STMT_CLOSE = 0x19u;
+public const unsigned int COM_STMT_RESET = 0x1Au;
+public const unsigned int COM_RESET_CONNECTION = 0x1Fu;
+
+// ===== Packet headers =====
+public const unsigned int PACKET_OK = 0x00u;
+public const unsigned int PACKET_AUTH_MORE_DATA = 0x01u;
+public const unsigned int PACKET_LOCAL_INFILE = 0xFBu;
+public const unsigned int PACKET_EOF = 0xFEu;
+public const unsigned int PACKET_ERR = 0xFFu;
+
+// Largest payload of a single packet, longer payloads are split into several packets
+public const unsigned long MAX_PACKET_PAYLOAD = 0xFFFFFFl;
+// Marker of a NULL value in a row of the text protocol
+public const unsigned int LENENC_NULL = 0xFBu;
+
+// ===== Byte helpers =====
+
+/**
+ * Returns the byte at the given index of a binary String as number from 0 to 255
+ */
+public inline f<unsigned int> mysqlByteAt(const String& data, unsigned long index) {
+    const char c = data[index];
+    return cast<unsigned int>(cast<byte>(c));
+}
+
+/**
+ * Turns a number from 0 to 255 into the char, that holds this byte
+ */
+public inline f<char> mysqlByteChar(unsigned int value) {
+    return cast<char>(cast<byte>(value & 0xFFu));
+}
+
+/**
+ * Appends a single byte to a binary String
+ */
+public inline p mysqlAppendByte(String& data, unsigned int value) {
+    data.append(mysqlByteChar(value));
+}
+
+/**
+ * Appends all bytes of a binary String to another one. `String.append(const String&)` stops at the first zero byte, so
+ * binary data has to go through this function.
+ */
+public inline p mysqlAppendBytes(String& data, const String& bytes) {
+    if !bytes.isEmpty() { data.append(bytes.getRaw(), bytes.getLength()); }
+}
+
+/**
+ * Copies a binary String to a byte array, that offers room for at least `bytes.getLength()` bytes
+ */
+public p mysqlCopyToBytes(const String& bytes, byte[] target) {
+    for unsigned long i = 0l; i < bytes.getLength(); i++ {
+        target[i] = cast<byte>(bytes[i]);
+    }
+}
+
+/**
+ * Turns the first `length` bytes of a byte array into a binary String
+ */
+public f<String> mysqlBytesToString(const byte[] bytes, unsigned long length) {
+    String converted = String();
+    for unsigned long i = 0l; i < length; i++ {
+        converted.append(cast<char>(bytes[i]));
+    }
+    return converted;
+}
+
+// ===== Writer =====
+
+/**
+ * Builds the payload of a packet
+ */
+public type MysqlPacketWriter struct {
+    public String data
+}
+
+public p MysqlPacketWriter.ctor() {
+    this.data = String();
+}
+
+public inline p MysqlPacketWriter.u8(unsigned int value) {
+    mysqlAppendByte(this.data, value);
+}
+
+public p MysqlPacketWriter.u16(unsigned int value) {
+    mysqlAppendByte(this.data, value);
+    mysqlAppendByte(this.data, value >> 8);
+}
+
+public p MysqlPacketWriter.u24(unsigned int value) {
+    mysqlAppendByte(this.data, value);
+    mysqlAppendByte(this.data, value >> 8);
+    mysqlAppendByte(this.data, value >> 16);
+}
+
+public p MysqlPacketWriter.u32(unsigned long value) {
+    for unsigned long i = 0l; i < 4l; i++ {
+        mysqlAppendByte(this.data, cast<unsigned int>((value >> (i * 8l)) & 0xFFl));
+    }
+}
+
+public p MysqlPacketWriter.u64(unsigned long value) {
+    for unsigned long i = 0l; i < 8l; i++ {
+        mysqlAppendByte(this.data, cast<unsigned int>((value >> (i * 8l)) & 0xFFl));
+    }
+}
+
+/**
+ * Appends `count` zero bytes
+ */
+public p MysqlPacketWriter.zeros(unsigned long count) {
+    for unsigned long i = 0l; i < count; i++ {
+        mysqlAppendByte(this.data, 0u);
+    }
+}
+
+/**
+ * Appends a length-encoded integer
+ */
+public p MysqlPacketWriter.lenEncInt(unsigned long value) {
+    if value < 251l {
+        this.u8(cast<unsigned int>(value));
+    } else if value < 0x10000l {
+        this.u8(0xFCu);
+        this.u16(cast<unsigned int>(value));
+    } else if value < 0x1000000l {
+        this.u8(0xFDu);
+        this.u24(cast<unsigned int>(value));
+    } else {
+        this.u8(0xFEu);
+        this.u64(value);
+    }
+}
+
+/**
+ * Appends raw bytes, without a length or terminator
+ */
+public inline p MysqlPacketWriter.bytes(const String& value) {
+    mysqlAppendBytes(this.data, value);
+}
+
+/**
+ * Appends raw bytes, without a length or terminator
+ */
+public p MysqlPacketWriter.bytes(string value) {
+    this.data.append(value);
+}
+
+/**
+ * Appends a string with a terminating zero byte
+ */
+public p MysqlPacketWriter.nulString(const String& value) {
+    mysqlAppendBytes(this.data, value);
+    mysqlAppendByte(this.data, 0u);
+}
+
+/**
+ * Appends a string with a terminating zero byte
+ */
+public p MysqlPacketWriter.nulString(string value) {
+    this.data.append(value);
+    mysqlAppendByte(this.data, 0u);
+}
+
+/**
+ * Appends a length-encoded string
+ */
+public p MysqlPacketWriter.lenEncString(const String& value) {
+    this.lenEncInt(value.getLength());
+    mysqlAppendBytes(this.data, value);
+}
+
+// ===== Reader =====
+
+/**
+ * Reads the fields of a packet payload one after the other. Reading past the end yields zeros and empty strings and
+ * marks the reader as failed, so a malformed packet can be detected once after reading all fields.
+ */
+public type MysqlPacketReader struct {
+    public String data
+    public unsigned long pos
+    public bool failed
+}
+
+public p MysqlPacketReader.ctor(const String& data) {
+    this.data = data;
+    this.pos = 0l;
+    this.failed = false;
+}
+
+public inline const f<unsigned long> MysqlPacketReader.remaining() {
+    return this.pos < this.data.getLength() ? this.data.getLength() - this.pos : 0l;
+}
+
+public inline const f<bool> MysqlPacketReader.atEnd() {
+    return this.pos >= this.data.getLength();
+}
+
+/**
+ * Checks if the next `count` bytes are available, and marks the reader as failed otherwise
+ */
+f<bool> MysqlPacketReader.has(unsigned long count) {
+    if this.remaining() < count {
+        this.failed = true;
+        this.pos = this.data.getLength();
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Returns the next byte without consuming it, or 0 at the end
+ */
+public f<unsigned int> MysqlPacketReader.peek() {
+    if this.atEnd() { return 0u; }
+    return mysqlByteAt(this.data, this.pos);
+}
+
+public p MysqlPacketReader.skip(unsigned long count) {
+    if this.has(count) { this.pos += count; }
+}
+
+public f<unsigned int> MysqlPacketReader.u8() {
+    if !this.has(1l) { return 0u; }
+    return mysqlByteAt(this.data, this.pos++);
+}
+
+public f<unsigned int> MysqlPacketReader.u16() {
+    if !this.has(2l) { return 0u; }
+    const unsigned int value = mysqlByteAt(this.data, this.pos) | (mysqlByteAt(this.data, this.pos + 1l) << 8);
+    this.pos += 2l;
+    return value;
+}
+
+public f<unsigned int> MysqlPacketReader.u24() {
+    if !this.has(3l) { return 0u; }
+    const unsigned int value = mysqlByteAt(this.data, this.pos) | (mysqlByteAt(this.data, this.pos + 1l) << 8) |
+                               (mysqlByteAt(this.data, this.pos + 2l) << 16);
+    this.pos += 3l;
+    return value;
+}
+
+/**
+ * Reads a little-endian unsigned integer of the given number of bytes (at most 8)
+ */
+public f<unsigned long> MysqlPacketReader.uint(unsigned long size) {
+    if !this.has(size) { return 0l; }
+    unsigned long value = 0l;
+    for unsigned long i = 0l; i < size; i++ {
+        value |= cast<unsigned long>(mysqlByteAt(this.data, this.pos + i)) << (i * 8l);
+    }
+    this.pos += size;
+    return value;
+}
+
+public inline f<unsigned long> MysqlPacketReader.u32() {
+    return this.uint(4l);
+}
+
+public inline f<unsigned long> MysqlPacketReader.u64() {
+    return this.uint(8l);
+}
+
+/**
+ * Reads a length-encoded integer. 0xFB (NULL) and 0xFF are no valid integers and read as 0.
+ */
+public f<unsigned long> MysqlPacketReader.lenEncInt() {
+    const unsigned int first = this.u8();
+    if first < 0xFBu { return cast<unsigned long>(first); }
+    if first == 0xFCu { return this.uint(2l); }
+    if first == 0xFDu { return this.uint(3l); }
+    if first == 0xFEu { return this.uint(8l); }
+    return 0l;
+}
+
+/**
+ * Checks if the next field is the NULL marker of the text protocol, and consumes it if so
+ */
+public f<bool> MysqlPacketReader.nullMarker() {
+    if !this.atEnd() && this.peek() == LENENC_NULL {
+        this.pos++;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Reads the given number of bytes
+ */
+public f<String> MysqlPacketReader.fixedString(unsigned long length) {
+    if length == 0l || !this.has(length) { return String(); }
+    const String value = this.data.getSubstring(this.pos, cast<long>(length));
+    this.pos += length;
+    return value;
+}
+
+/**
+ * Reads a string, that ends with a zero byte (or at the end of the packet)
+ */
+public f<String> MysqlPacketReader.nulString() {
+    unsigned long end = this.pos;
+    while end < this.data.getLength() && mysqlByteAt(this.data, end) != 0u {
+        end++;
+    }
+    const String value = end > this.pos ? this.data.getSubstring(this.pos, cast<long>(end - this.pos)) : String();
+    this.pos = end < this.data.getLength() ? end + 1l : end;
+    return value;
+}
+
+/**
+ * Reads a length-encoded string
+ */
+public f<String> MysqlPacketReader.lenEncString() {
+    const unsigned long length = this.lenEncInt();
+    return this.fixedString(length);
+}
+
+/**
+ * Reads the rest of the packet
+ */
+public f<String> MysqlPacketReader.restString() {
+    return this.fixedString(this.remaining());
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlPacketLenEncInt() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.lenEncInt(0l);
+    writer.lenEncInt(250l);
+    writer.lenEncInt(251l);
+    writer.lenEncInt(0xFFFFl);
+    writer.lenEncInt(0x10000l);
+    writer.lenEncInt(0x1000000l);
+    writer.lenEncInt(0x123456789ABCl);
+    assert writer.data.getLength() == 1l + 1l + 3l + 3l + 4l + 9l + 9l;
+    assert mysqlByteAt(writer.data, 2l) == 0xFCu;
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert reader.lenEncInt() == 0l;
+    assert reader.lenEncInt() == 250l;
+    assert reader.lenEncInt() == 251l;
+    assert reader.lenEncInt() == 0xFFFFl;
+    assert reader.lenEncInt() == 0x10000l;
+    assert reader.lenEncInt() == 0x1000000l;
+    assert reader.lenEncInt() == 0x123456789ABCl;
+    assert reader.atEnd();
+    assert !reader.failed;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlPacketStrings() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u8(7u);
+    writer.u16(0xBEEFu);
+    writer.u24(0x123456u);
+    writer.u32(0xDEADBEEFl);
+    writer.nulString("root");
+    String binary = String();
+    mysqlAppendByte(binary, 0u);
+    mysqlAppendByte(binary, 0xFFu);
+    mysqlAppendByte(binary, 0x41u);
+    writer.lenEncString(binary);
+    writer.bytes("rest");
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert reader.u8() == 7u;
+    assert reader.u16() == 0xBEEFu;
+    assert reader.u24() == 0x123456u;
+    assert reader.u32() == 0xDEADBEEFl;
+    assert reader.nulString() == "root";
+    const String readBinary = reader.lenEncString();
+    assert readBinary.getLength() == 3l;
+    assert mysqlByteAt(readBinary, 1l) == 0xFFu;
+    assert readBinary == binary;
+    assert reader.restString() == "rest";
+    assert !reader.failed;
+    // Reading past the end is detected
+    assert reader.u16() == 0u;
+    assert reader.failed;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlPacketNullMarker() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u8(LENENC_NULL);
+    writer.lenEncString(String("x"));
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert reader.nullMarker();
+    assert !reader.nullMarker();
+    assert reader.lenEncString() == "x";
+    return true;
+}

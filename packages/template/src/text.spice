@@ -444,7 +444,7 @@ f<bool> testTextEscaping() {
     assert tplUrlEncode(String("a b/c_d~")) == "a%20b%2Fc_d~";
     assert tplUrlEncode(String("a b/c"), true) == "a%20b/c";
     assert tplCompareText(String("a"), String("b")) < 0 && tplCompareText(String("b"), String("a")) > 0;
-    assert tplCharCount(String("caf\u00e9")) >= 4l;
+    assert tplCharCount(String("café")) >= 4l;
     assert tplReplace(String("aaa"), String("a"), String("b"), 2l) == "bba";
     const Vector<String> words = tplSplit(String("  one two\n three "), String(""));
     assert words.getSize() == 3l && words.get(2l) == "three";

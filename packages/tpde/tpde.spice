@@ -124,7 +124,7 @@ public f<byte*> Mapper.lookupGlobal(const llvm::Function& function) {
     if !this.isValid() {
         return nil<byte*>;
     }
-    return TPDEMapperLookupGlobal(this.self, function.self);
+    return TPDEMapperLookupGlobal(this.self, function.getRef());
 }
 
 /**
@@ -137,7 +137,7 @@ public f<byte*> Mapper.lookupGlobal(const llvm::Value& global) {
     if !this.isValid() {
         return nil<byte*>;
     }
-    return TPDEMapperLookupGlobal(this.self, global.self);
+    return TPDEMapperLookupGlobal(this.self, global.getRef());
 }
 
 // ===== Compiler =====

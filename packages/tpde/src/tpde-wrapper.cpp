@@ -31,10 +31,10 @@
 #endif
 
 extern "C" {
-typedef struct TPDEOpaqueCompiler *TPDECompilerRef;
-typedef struct TPDEOpaqueMapper *TPDEMapperRef;
+using TPDECompilerRef = struct TPDEOpaqueCompiler *;
+using TPDEMapperRef = struct TPDEOpaqueMapper *;
 /* Resolves the address of an external symbol, that the compiled module references. Returns null if it is unknown */
-typedef void *(*TPDESymbolResolver)(const char *name);
+using TPDESymbolResolver = void *(*)(const char *name);
 }
 
 namespace {
@@ -53,21 +53,6 @@ bool compileModule(TPDECompilerRef compiler, LLVMModuleRef module, std::vector<u
 
 // Handle of a mapped module. Handles can be cloned, they share the mapping, which is released with the last handle
 using MapperHandle = std::shared_ptr<tpde_llvm::JITMapper>;
-
-// Compile the module and map it into memory. The resolver resolves references to external symbols. Returns true on success
-bool compileAndMapModule(TPDECompilerRef compiler, LLVMModuleRef module, std::function<void *(std::string_view)> resolver,
-                         TPDEMapperRef *outMapper, char **errorMessage) {
-  llvm::Module *mod = llvm::unwrap(module);
-  tpde_llvm::JITMapper mapper =
-      reinterpret_cast<tpde_llvm::LLVMCompiler *>(compiler)->compile_and_map(*mod, std::move(resolver));
-  if (!mapper) {
-    const std::string message = "TPDE failed to compile and map module '" + mod->getName().str() + "'";
-    *errorMessage = LLVMCreateMessage(message.c_str());
-    return false;
-  }
-  *outMapper = reinterpret_cast<TPDEMapperRef>(new MapperHandle(std::make_shared<tpde_llvm::JITMapper>(std::move(mapper))));
-  return true;
-}
 #else
 // Report, that the bindings are not backed by TPDE. Returns true, like the failing API functions
 LLVMBool reportUnavailable(char **errorMessage) {
@@ -132,11 +117,19 @@ LLVMBool TPDECompileToMemoryBuffer(TPDECompilerRef compiler, LLVMModuleRef modul
 LLVMBool TPDECompileAndMap(TPDECompilerRef compiler, LLVMModuleRef module, TPDESymbolResolver resolver,
                            TPDEMapperRef *outMapper, char **errorMessage) {
   *outMapper = nullptr;
-  auto resolve = [resolver](std::string_view name) -> void * {
-    const std::string nameStr(name);
-    return resolver != nullptr ? resolver(nameStr.c_str()) : dlsym(RTLD_DEFAULT, nameStr.c_str());
-  };
-  return compileAndMapModule(compiler, module, resolve, outMapper, errorMessage) ? 0 : 1;
+  llvm::Module *mod = llvm::unwrap(module);
+  tpde_llvm::JITMapper mapper = reinterpret_cast<tpde_llvm::LLVMCompiler *>(compiler)->compile_and_map(
+      *mod, [resolver](std::string_view name) -> void * {
+        const std::string nameStr(name);
+        return resolver != nullptr ? resolver(nameStr.c_str()) : dlsym(RTLD_DEFAULT, nameStr.c_str());
+      });
+  if (!mapper) {
+    const std::string message = "TPDE failed to compile and map module '" + mod->getName().str() + "'";
+    *errorMessage = LLVMCreateMessage(message.c_str());
+    return 1;
+  }
+  *outMapper = reinterpret_cast<TPDEMapperRef>(new MapperHandle(std::make_shared<tpde_llvm::JITMapper>(std::move(mapper))));
+  return 0;
 }
 
 /* Get another handle of a mapper, that shares the mapped code. The code is released with the last handle */

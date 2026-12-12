@@ -456,6 +456,12 @@ f<bool> testCompileModule() {
     return true;
 }
 
+// Layout of a Spice function pointer: the code address and the pointer to the captures of a lambda, which is not used here
+type FatFunctionPointer struct {
+    byte* code
+    byte* captures
+}
+
 // Resolver for the test below, that does not know any symbol
 f<byte*> resolveNothing(string name) {
     return nil<byte*>;
@@ -492,6 +498,12 @@ f<bool> testCompileAndMapModule() {
     assert errorMessage.isEmpty();
     assert mapper.isValid();
     assert mapper.lookupGlobal(addFunc) != nil<byte*>;
+    unsafe {
+        FatFunctionPointer fatPtr = FatFunctionPointer{ mapper.lookupGlobal(addFunc), nil<byte*> };
+        f<int>(int, int)* addPtr = cast<f<int>(int, int)*>(&fatPtr);
+        f<int>(int, int) add = *addPtr;
+        assert add(20, 22) == 42;
+    }
 
     // Copies share the mapped code and keep it alive
     {

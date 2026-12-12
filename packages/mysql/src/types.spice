@@ -1,0 +1,321 @@
+#![core.compiler.warnings.ignore]
+
+// Own imports
+import "protocol";
+import "sql";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Column types and flags, and the decoding of values of the binary protocol (prepared statements) into the same text
+// that the text protocol sends for them, so that both kinds of results can be read the same way.
+// https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_binary_resultset.html
+// ---------------------------------------------------------------------------------------------------------------------
+
+// ===== Column types (enum_field_types) =====
+const unsigned int FIELD_TYPE_DECIMAL = 0u;
+const unsigned int FIELD_TYPE_TINY = 1u;
+const unsigned int FIELD_TYPE_SHORT = 2u;
+const unsigned int FIELD_TYPE_LONG = 3u;
+const unsigned int FIELD_TYPE_FLOAT = 4u;
+const unsigned int FIELD_TYPE_DOUBLE = 5u;
+const unsigned int FIELD_TYPE_NULL = 6u;
+const unsigned int FIELD_TYPE_TIMESTAMP = 7u;
+const unsigned int FIELD_TYPE_LONGLONG = 8u;
+const unsigned int FIELD_TYPE_INT24 = 9u;
+const unsigned int FIELD_TYPE_DATE = 10u;
+const unsigned int FIELD_TYPE_TIME = 11u;
+const unsigned int FIELD_TYPE_DATETIME = 12u;
+const unsigned int FIELD_TYPE_YEAR = 13u;
+const unsigned int FIELD_TYPE_NEWDATE = 14u;
+const unsigned int FIELD_TYPE_VARCHAR = 15u;
+const unsigned int FIELD_TYPE_BIT = 16u;
+const unsigned int FIELD_TYPE_VECTOR = 242u;
+const unsigned int FIELD_TYPE_JSON = 245u;
+const unsigned int FIELD_TYPE_NEWDECIMAL = 246u;
+const unsigned int FIELD_TYPE_ENUM = 247u;
+const unsigned int FIELD_TYPE_SET = 248u;
+const unsigned int FIELD_TYPE_TINY_BLOB = 249u;
+const unsigned int FIELD_TYPE_MEDIUM_BLOB = 250u;
+const unsigned int FIELD_TYPE_LONG_BLOB = 251u;
+const unsigned int FIELD_TYPE_BLOB = 252u;
+const unsigned int FIELD_TYPE_VAR_STRING = 253u;
+const unsigned int FIELD_TYPE_STRING = 254u;
+const unsigned int FIELD_TYPE_GEOMETRY = 255u;
+
+// ===== Column flags =====
+const unsigned int FIELD_NOT_NULL_FLAG = 0x1u;
+const unsigned int FIELD_PRI_KEY_FLAG = 0x2u;
+const unsigned int FIELD_UNIQUE_KEY_FLAG = 0x4u;
+const unsigned int FIELD_MULTIPLE_KEY_FLAG = 0x8u;
+const unsigned int FIELD_BLOB_FLAG = 0x10u;
+const unsigned int FIELD_UNSIGNED_FLAG = 0x20u;
+const unsigned int FIELD_ZEROFILL_FLAG = 0x40u;
+const unsigned int FIELD_BINARY_FLAG = 0x80u;
+const unsigned int FIELD_ENUM_FLAG = 0x100u;
+const unsigned int FIELD_AUTO_INCREMENT_FLAG = 0x200u;
+const unsigned int FIELD_TIMESTAMP_FLAG = 0x400u;
+const unsigned int FIELD_SET_FLAG = 0x800u;
+
+// Collation id of binary strings (BINARY, VARBINARY, BLOB)
+const unsigned int FIELD_BINARY_COLLATION = 63u;
+
+// ===== Number formatting =====
+
+/**
+ * Formats an unsigned number in decimal, with leading zeros up to the given width
+ */
+public f<String> mysqlFormatUnsigned(unsigned long value, unsigned long width = 1l) {
+    String digits = String();
+    unsigned long rest = value;
+    while rest > 0l || digits.getLength() < width {
+        digits.append(cast<char>(cast<unsigned int>('0') + cast<unsigned int>(rest % 10l)));
+        rest /= 10l;
+    }
+    digits.reverse();
+    return digits;
+}
+
+/**
+ * Formats a signed number in decimal
+ */
+public f<String> mysqlFormatSigned(long value) {
+    if value >= 0l { return mysqlFormatUnsigned(cast<unsigned long>(value)); }
+    // Negate in unsigned arithmetic, which also works for the smallest long
+    const unsigned long bits = cast<unsigned long>(value);
+    const unsigned long magnitude = ~bits + 1l;
+    String formatted = String("-");
+    formatted += mysqlFormatUnsigned(magnitude);
+    return formatted;
+}
+
+/**
+ * Formats the fraction of a second with the given number of digits (0 to 6), e.g. ".120" for 120000 microseconds and
+ * 3 digits
+ */
+f<String> mysqlFormatFraction(unsigned long micros, unsigned int digits) {
+    if digits == 0u || digits > 6u { return String(); }
+    String fraction = String(".");
+    const String allDigits = mysqlFormatUnsigned(micros, 6l);
+    fraction += allDigits.getSubstring(0l, cast<long>(digits));
+    return fraction;
+}
+
+// ===== Type classes =====
+
+/**
+ * Integer column types
+ */
+public f<bool> mysqlIsIntegerType(unsigned int fieldType) {
+    return fieldType == FIELD_TYPE_TINY || fieldType == FIELD_TYPE_SHORT || fieldType == FIELD_TYPE_LONG || fieldType == FIELD_TYPE_LONGLONG ||
+           fieldType == FIELD_TYPE_INT24 || fieldType == FIELD_TYPE_YEAR;
+}
+
+/**
+ * Numeric column types (integers, fixed and floating point)
+ */
+public f<bool> mysqlIsNumericType(unsigned int fieldType) {
+    return mysqlIsIntegerType(fieldType) || fieldType == FIELD_TYPE_DECIMAL || fieldType == FIELD_TYPE_NEWDECIMAL ||
+           fieldType == FIELD_TYPE_FLOAT || fieldType == FIELD_TYPE_DOUBLE;
+}
+
+/**
+ * Date and time column types
+ */
+public f<bool> mysqlIsTemporalType(unsigned int fieldType) {
+    return fieldType == FIELD_TYPE_DATE || fieldType == FIELD_TYPE_NEWDATE || fieldType == FIELD_TYPE_DATETIME ||
+           fieldType == FIELD_TYPE_TIMESTAMP || fieldType == FIELD_TYPE_TIME;
+}
+
+// ===== Binary protocol =====
+
+/**
+ * Reads a value of the binary protocol and formats it like the text protocol does
+ *
+ * @param reader Reader, positioned at the value
+ * @param fieldType Column type
+ * @param flags Column flags (for FIELD_UNSIGNED_FLAG)
+ * @param decimals Fractional digits of temporal columns
+ * @return Value as text
+ */
+public f<String> mysqlReadBinaryValue(MysqlPacketReader& reader, unsigned int fieldType, unsigned int flags, unsigned int decimals) {
+    const bool isUnsigned = (flags & FIELD_UNSIGNED_FLAG) != 0u;
+    switch fieldType {
+        case FIELD_TYPE_TINY: {
+            const unsigned long value = reader.uint(1l);
+            if isUnsigned || value < 0x80l { return mysqlFormatUnsigned(value); }
+            return mysqlFormatSigned(cast<long>(value) - 0x100l);
+        }
+        case FIELD_TYPE_SHORT, FIELD_TYPE_YEAR: {
+            const unsigned long value = reader.uint(2l);
+            if isUnsigned || fieldType == FIELD_TYPE_YEAR || value < 0x8000l { return mysqlFormatUnsigned(value); }
+            return mysqlFormatSigned(cast<long>(value) - 0x10000l);
+        }
+        case FIELD_TYPE_LONG, FIELD_TYPE_INT24: {
+            const unsigned long value = reader.uint(4l);
+            if isUnsigned || value < 0x80000000l { return mysqlFormatUnsigned(value); }
+            return mysqlFormatSigned(cast<long>(value) - 0x100000000l);
+        }
+        case FIELD_TYPE_LONGLONG: {
+            const unsigned long value = reader.uint(8l);
+            if isUnsigned { return mysqlFormatUnsigned(value); }
+            return mysqlFormatSigned(cast<long>(value));
+        }
+        case FIELD_TYPE_FLOAT: {
+            return mysqlFormatFloat(mysqlFloatBitsToDouble(cast<unsigned int>(reader.uint(4l))));
+        }
+        case FIELD_TYPE_DOUBLE: {
+            return mysqlFormatDouble(mysqlDoubleFromBits(reader.uint(8l)));
+        }
+        case FIELD_TYPE_DATE, FIELD_TYPE_NEWDATE, FIELD_TYPE_DATETIME, FIELD_TYPE_TIMESTAMP: {
+            const unsigned long length = cast<unsigned long>(reader.u8());
+            unsigned long year = 0l;
+            unsigned long month = 0l;
+            unsigned long day = 0l;
+            unsigned long hour = 0l;
+            unsigned long minute = 0l;
+            unsigned long second = 0l;
+            unsigned long micros = 0l;
+            if length >= 4l {
+                year = reader.uint(2l);
+                month = reader.uint(1l);
+                day = reader.uint(1l);
+            }
+            if length >= 7l {
+                hour = reader.uint(1l);
+                minute = reader.uint(1l);
+                second = reader.uint(1l);
+            }
+            if length >= 11l { micros = reader.uint(4l); }
+            String text = mysqlFormatUnsigned(year, 4l);
+            text += "-";
+            text += mysqlFormatUnsigned(month, 2l);
+            text += "-";
+            text += mysqlFormatUnsigned(day, 2l);
+            if fieldType == FIELD_TYPE_DATE || fieldType == FIELD_TYPE_NEWDATE { return text; }
+            text += " ";
+            text += mysqlFormatUnsigned(hour, 2l);
+            text += ":";
+            text += mysqlFormatUnsigned(minute, 2l);
+            text += ":";
+            text += mysqlFormatUnsigned(second, 2l);
+            text += mysqlFormatFraction(micros, decimals);
+            return text;
+        }
+        case FIELD_TYPE_TIME: {
+            const unsigned long length = cast<unsigned long>(reader.u8());
+            bool negative = false;
+            unsigned long hours = 0l;
+            unsigned long minute = 0l;
+            unsigned long second = 0l;
+            unsigned long micros = 0l;
+            if length >= 8l {
+                negative = reader.u8() == 1u;
+                hours = reader.uint(4l) * 24l;
+                hours += reader.uint(1l);
+                minute = reader.uint(1l);
+                second = reader.uint(1l);
+            }
+            if length >= 12l { micros = reader.uint(4l); }
+            String text = String(negative ? "-" : "");
+            text += mysqlFormatUnsigned(hours, 2l);
+            text += ":";
+            text += mysqlFormatUnsigned(minute, 2l);
+            text += ":";
+            text += mysqlFormatUnsigned(second, 2l);
+            text += mysqlFormatFraction(micros, decimals);
+            return text;
+        }
+        default: {
+            // Strings, blobs, decimals, JSON, BIT, ENUM, SET, GEOMETRY and VECTOR are length-encoded strings
+            return reader.lenEncString();
+        }
+    }
+}
+
+// ===== Tests =====
+
+#[test]
+f<bool> testMysqlFormatIntegers() {
+    assert mysqlFormatUnsigned(0l) == "0";
+    assert mysqlFormatUnsigned(18446744073709551615ul) == "18446744073709551615";
+    assert mysqlFormatUnsigned(7l, 3l) == "007";
+    assert mysqlFormatSigned(-42l) == "-42";
+    assert mysqlFormatSigned(-9223372036854775807l - 1l) == "-9223372036854775808";
+    return true;
+}
+
+#[test]
+f<bool> testMysqlBinaryIntegers() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u8(0xFFu);           // TINY -1
+    writer.u8(0xFFu);           // TINY UNSIGNED 255
+    writer.u16(0x8000u);        // SHORT -32768
+    writer.u32(0xFFFFFFFEl);    // LONG -2
+    writer.u64(0xFFFFFFFFFFFFFFFFul); // LONGLONG -1
+    writer.u64(0xFFFFFFFFFFFFFFFFul); // LONGLONG UNSIGNED
+    writer.u16(2024u);          // YEAR
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_TINY, 0u, 0u) == "-1";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_TINY, FIELD_UNSIGNED_FLAG, 0u) == "255";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_SHORT, 0u, 0u) == "-32768";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_LONG, 0u, 0u) == "-2";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_LONGLONG, 0u, 0u) == "-1";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_LONGLONG, FIELD_UNSIGNED_FLAG, 0u) == "18446744073709551615";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_YEAR, FIELD_UNSIGNED_FLAG, 0u) == "2024";
+    assert reader.atEnd() && !reader.failed;
+    return true;
+}
+
+#[test]
+f<bool> testMysqlBinaryFloats() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    writer.u32(0x4048F5C3l);              // FLOAT 3.14
+    writer.u64(mysqlDoubleToBits(0.1));         // DOUBLE 0.1
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_FLOAT, 0u, 31u) == "3.14";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_DOUBLE, 0u, 31u) == "0.1";
+    return true;
+}
+
+#[test]
+f<bool> testMysqlBinaryTemporal() {
+    MysqlPacketWriter writer = MysqlPacketWriter();
+    // DATETIME(3) 2026-12-12 08:05:09.120
+    writer.u8(11u);
+    writer.u16(2026u);
+    writer.u8(12u);
+    writer.u8(12u);
+    writer.u8(8u);
+    writer.u8(5u);
+    writer.u8(9u);
+    writer.u32(120000l);
+    // DATE 2026-01-02 (sent with 4 bytes)
+    writer.u8(4u);
+    writer.u16(2026u);
+    writer.u8(1u);
+    writer.u8(2u);
+    // DATETIME at midnight (sent with 4 bytes)
+    writer.u8(4u);
+    writer.u16(2026u);
+    writer.u8(1u);
+    writer.u8(2u);
+    // Zero DATETIME
+    writer.u8(0u);
+    // TIME -1 day 02:03:04
+    writer.u8(8u);
+    writer.u8(1u);
+    writer.u32(1l);
+    writer.u8(2u);
+    writer.u8(3u);
+    writer.u8(4u);
+    // Strings and decimals
+    writer.lenEncString(String("12.50"));
+    MysqlPacketReader reader = MysqlPacketReader(writer.data);
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_DATETIME, 0u, 3u) == "2026-12-12 08:05:09.120";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_DATE, 0u, 0u) == "2026-01-02";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_DATETIME, 0u, 0u) == "2026-01-02 00:00:00";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_TIMESTAMP, 0u, 0u) == "0000-00-00 00:00:00";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_TIME, 0u, 0u) == "-26:03:04";
+    assert mysqlReadBinaryValue(reader, FIELD_TYPE_NEWDECIMAL, 0u, 2u) == "12.50";
+    assert reader.atEnd() && !reader.failed;
+    return true;
+}

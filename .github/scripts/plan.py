@@ -23,7 +23,7 @@ PACKAGES_DIR = Path("packages")
 # Changes to these paths affect every package
 GLOBAL_PATHS = (".github/workflows/ci.yml", ".github/scripts/")
 # Named setup steps, that .github/workflows/ci.yml implements
-KNOWN_SETUP_STEPS = {"llvm"}
+KNOWN_SETUP_STEPS = {"llvm", "mysql"}
 KNOWN_CI_KEYS = {"apt", "setup", "tests"}
 
 

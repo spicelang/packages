@@ -39,6 +39,15 @@ ext f<unsigned long> LLVMGetBufferSize(LLVMMemoryBufferRef /*MemBuf*/);
 ext p LLVMDisposeMemoryBuffer(LLVMMemoryBufferRef /*MemBuf*/);
 ext p LLVMDisposeMessage(string /*Message*/);
 
+// Layout of a Spice function pointer: the address of the code and the pointer to the captures of a lambda. Functions of mapped
+// modules don't capture anything, so the latter is nil
+type FatFunctionPointer struct {
+    byte* code
+    byte* captures
+}
+
+type T dyn;
+
 /**
  * Check if these bindings are backed by TPDE. They are not on platforms TPDE does not support (TPDE only emits ELF objects
  * for x86_64 and aarch64) and when TPDE_FLAGS was not set while linking.
@@ -141,15 +150,6 @@ public f<byte*> Mapper.lookupGlobal(const llvm::Value& global) {
     return TPDEMapperLookupGlobal(this.self, global.getRef());
 }
 
-// Layout of a Spice function pointer: the address of the code and the pointer to the captures of a lambda. Functions of mapped
-// modules don't capture anything, so the latter is nil
-type FatFunctionPointer struct {
-    byte* code
-    byte* captures
-}
-
-type T dyn;
-
 /**
  * Get a function of the compiled module as callable function pointer. Pass the function type as template argument:
  * mapper.lookupFunction<f<int>(int, int)>(addFunction). The function type has to match the signature of the function, which
@@ -159,15 +159,9 @@ type T dyn;
  * @return Function pointer or nil, if the function is not part of the compiled module or the mapper is not valid
  */
 public f<T> Mapper.lookupFunction<T>(const llvm::Function& function) {
-    const byte* address = this.lookupGlobal(function);
-    if address == nil<byte*> {
-        return nil<T>;
-    }
-    FatFunctionPointer fatPtr = FatFunctionPointer{ address, nil<byte*> };
     unsafe {
-        // Spice can't cast raw addresses to function types, so reinterpret the function pointer layout
-        T* functionPtr = cast<T*>(&fatPtr);
-        return *functionPtr;
+        FatFunctionPointer fatPtr = FatFunctionPointer{this.lookupGlobal(function), nil<byte*>};
+        return *cast<T*>(&fatPtr);
     }
 }
 

@@ -380,10 +380,6 @@ f<bool> testUnsupportedTarget() {
     assert wasmCompiler.compileAndMap(module, mapper, errorMessage);
     assert errorMessage == "The TPDE compiler is not valid";
     assert !mapper.isValid();
-    Mapper mapper;
-    assert wasmCompiler.compileAndMap(module, mapper, errorMessage);
-    assert errorMessage == "The TPDE compiler is not valid";
-    assert !mapper.isValid();
 
     // Copies of an invalid compiler are invalid as well
     Compiler copy = wasmCompiler;

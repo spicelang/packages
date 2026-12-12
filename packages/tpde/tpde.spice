@@ -159,9 +159,14 @@ public f<byte*> Mapper.lookupGlobal(const llvm::Value& global) {
  * @return Function pointer or nil, if the function is not part of the compiled module or the mapper is not valid
  */
 public f<T> Mapper.lookupFunction<T>(const llvm::Function& function) {
+    const byte* address = this.lookupGlobal(function);
+    if address == nil<byte*> {
+        return nil<T>;
+    }
     unsafe {
-        FatFunctionPointer fatPtr = FatFunctionPointer{this.lookupGlobal(function), nil<byte*>};
-        return *cast<T*>(&fatPtr);
+        FatFunctionPointer fatPtr = FatFunctionPointer{address, nil<byte*>};
+        T* functionPtr = cast<T*>(&fatPtr);
+        return *functionPtr;
     }
 }
 

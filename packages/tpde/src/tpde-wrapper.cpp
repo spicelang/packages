@@ -139,12 +139,6 @@ LLVMBool TPDECompileAndMap(TPDECompilerRef compiler, LLVMModuleRef module, TPDES
   return compileAndMapModule(compiler, module, resolve, outMapper, errorMessage) ? 0 : 1;
 }
 
-/* Like TPDECompileAndMap, but resolves external symbols within the running process */
-LLVMBool TPDECompileAndMapDefault(TPDECompilerRef compiler, LLVMModuleRef module, TPDEMapperRef *outMapper,
-                                  char **errorMessage) {
-  return TPDECompileAndMap(compiler, module, nullptr, outMapper, errorMessage);
-}
-
 /* Get another handle of a mapper, that shares the mapped code. The code is released with the last handle */
 TPDEMapperRef TPDECloneMapper(TPDEMapperRef mapper) {
   return reinterpret_cast<TPDEMapperRef>(new MapperHandle(*reinterpret_cast<MapperHandle *>(mapper)));
@@ -183,12 +177,6 @@ LLVMBool TPDECompileToMemoryBuffer(TPDECompilerRef, LLVMModuleRef, LLVMMemoryBuf
 /* Stub: report, that TPDE is not available */
 LLVMBool TPDECompileAndMap(TPDECompilerRef, LLVMModuleRef, TPDESymbolResolver, TPDEMapperRef *outMapper,
                            char **errorMessage) {
-  *outMapper = nullptr;
-  return reportUnavailable(errorMessage);
-}
-
-/* Stub: report, that TPDE is not available */
-LLVMBool TPDECompileAndMapDefault(TPDECompilerRef, LLVMModuleRef, TPDEMapperRef *outMapper, char **errorMessage) {
   *outMapper = nullptr;
   return reportUnavailable(errorMessage);
 }

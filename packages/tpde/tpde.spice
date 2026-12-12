@@ -30,7 +30,6 @@ ext p TPDEDisposeCompiler(TPDECompilerRef /*Compiler*/);
 ext f<LLVMBool> TPDECompileToObjectFile(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, string /*Filename*/, string* /*ErrorMessage*/);
 ext f<LLVMBool> TPDECompileToMemoryBuffer(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, LLVMMemoryBufferRef* /*OutMemBuf*/, string* /*ErrorMessage*/);
 ext f<LLVMBool> TPDECompileAndMap(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, byte* /*Resolver*/, TPDEMapperRef* /*OutMapper*/, string* /*ErrorMessage*/);
-ext f<LLVMBool> TPDECompileAndMapDefault(TPDECompilerRef /*Compiler*/, LLVMModuleRef /*M*/, TPDEMapperRef* /*OutMapper*/, string* /*ErrorMessage*/);
 ext f<TPDEMapperRef> TPDECloneMapper(TPDEMapperRef /*Mapper*/);
 ext p TPDEDisposeMapper(TPDEMapperRef /*Mapper*/);
 ext f<byte*> TPDEMapperLookupGlobal(TPDEMapperRef /*Mapper*/, LLVMValueRef /*Global*/);
@@ -297,7 +296,7 @@ public f<bool> Compiler.compileAndMap(llvm::Module& module, Mapper& mapper, Stri
     mapper.dispose();
     string outMessage = nil<string>;
     TPDEMapperRef outMapper = nil<TPDEMapperRef>;
-    const bool errorOccurred = TPDECompileAndMapDefault(this.self, module.getRef(), &outMapper, &outMessage) != 0;
+    const bool errorOccurred = TPDECompileAndMap(this.self, module.getRef(), nil<byte*>, &outMapper, &outMessage) != 0;
     if outMessage != nil<string> {
         errorMessage = String(outMessage);
         LLVMDisposeMessage(outMessage);

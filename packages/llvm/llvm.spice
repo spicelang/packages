@@ -903,6 +903,11 @@ public p Value.dump() {
     LLVMDumpValue(this.self);
 }
 
+// Raw LLVM C API handle of this value, for bindings that build on top of the LLVM C API (e.g. the TPDE bindings)
+public const f<byte*> Value.getRef() {
+    return this.self;
+}
+
 // ===== Constant =====
 public type Constant alias Value;
 
@@ -1297,6 +1302,11 @@ public p Function.ctor(Module module, string name, Type fctTy) {
 
 public f<Type> Function.getType() {
     return this.fctType;
+}
+
+// Raw LLVM C API handle of this function, for bindings that build on top of the LLVM C API (e.g. the TPDE bindings)
+public const f<byte*> Function.getRef() {
+    return this.self;
 }
 
 public p Function.setLinkage(LLVMLinkage linkage) {

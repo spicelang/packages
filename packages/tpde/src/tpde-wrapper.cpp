@@ -10,14 +10,19 @@
  */
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <llvm-c/Core.h>
 
 #if defined(__linux__) && __has_include(<tpde-llvm/LLVMCompiler.hpp>)
 #define SPICE_TPDE_AVAILABLE 1
+#include <dlfcn.h>
+#include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/Module.h>
 #include <llvm/TargetParser/Triple.h>
 #include <tpde-llvm/LLVMCompiler.hpp>
@@ -26,7 +31,10 @@
 #endif
 
 extern "C" {
-typedef struct TPDEOpaqueCompiler *TPDECompilerRef;
+using TPDECompilerRef = struct TPDEOpaqueCompiler *;
+using TPDEMapperRef = struct TPDEOpaqueMapper *;
+/* Resolves the address of an external symbol, that the compiled module references. Returns null if it is unknown */
+using TPDESymbolResolver = void *(*)(const char *name);
 }
 
 namespace {
@@ -42,6 +50,9 @@ bool compileModule(TPDECompilerRef compiler, LLVMModuleRef module, std::vector<u
   }
   return true;
 }
+
+// Handle of a mapped module. Handles can be cloned, they share the mapping, which is released with the last handle
+using MapperHandle = std::shared_ptr<tpde_llvm::JITMapper>;
 #else
 // Report, that the bindings are not backed by TPDE. Returns true, like the failing API functions
 LLVMBool reportUnavailable(char **errorMessage) {
@@ -100,6 +111,43 @@ LLVMBool TPDECompileToMemoryBuffer(TPDECompilerRef compiler, LLVMModuleRef modul
   return 0;
 }
 
+/* Compile the module and map it into memory. External symbols are resolved with the given resolver, or if it is null, within
+ * the symbols of the running process. The module might be modified during compilation. Release the mapper with
+ * TPDEDisposeMapper, the mapped code is only valid until then */
+LLVMBool TPDECompileAndMap(TPDECompilerRef compiler, LLVMModuleRef module, TPDESymbolResolver resolver,
+                           TPDEMapperRef *outMapper, char **errorMessage) {
+  *outMapper = nullptr;
+  llvm::Module *mod = llvm::unwrap(module);
+  tpde_llvm::JITMapper mapper = reinterpret_cast<tpde_llvm::LLVMCompiler *>(compiler)->compile_and_map(
+      *mod, [resolver](std::string_view name) -> void * {
+        const std::string nameStr(name);
+        return resolver != nullptr ? resolver(nameStr.c_str()) : dlsym(RTLD_DEFAULT, nameStr.c_str());
+      });
+  if (!mapper) {
+    const std::string message = "TPDE failed to compile and map module '" + mod->getName().str() + "'";
+    *errorMessage = LLVMCreateMessage(message.c_str());
+    return 1;
+  }
+  *outMapper = reinterpret_cast<TPDEMapperRef>(new MapperHandle(std::make_shared<tpde_llvm::JITMapper>(std::move(mapper))));
+  return 0;
+}
+
+/* Get another handle of a mapper, that shares the mapped code. The code is released with the last handle */
+TPDEMapperRef TPDECloneMapper(TPDEMapperRef mapper) {
+  return reinterpret_cast<TPDEMapperRef>(new MapperHandle(*reinterpret_cast<MapperHandle *>(mapper)));
+}
+
+/* Dispose a mapper handle. The mapped code is released with the last handle */
+void TPDEDisposeMapper(TPDEMapperRef mapper) { delete reinterpret_cast<MapperHandle *>(mapper); }
+
+/* Get the address of a global (function or variable) of the compiled module. Returns null if the value is not a global */
+void *TPDEMapperLookupGlobal(TPDEMapperRef mapper, LLVMValueRef global) {
+  auto *globalValue = llvm::dyn_cast_or_null<llvm::GlobalValue>(llvm::unwrap(global));
+  if (globalValue == nullptr)
+    return nullptr;
+  return (*reinterpret_cast<MapperHandle *>(mapper))->lookup_global(globalValue);
+}
+
 #else
 
 /* Stub: TPDE is not available, so there is no compiler for any triple */
@@ -118,6 +166,22 @@ LLVMBool TPDECompileToMemoryBuffer(TPDECompilerRef, LLVMModuleRef, LLVMMemoryBuf
   *outMemBuf = nullptr;
   return reportUnavailable(errorMessage);
 }
+
+/* Stub: report, that TPDE is not available */
+LLVMBool TPDECompileAndMap(TPDECompilerRef, LLVMModuleRef, TPDESymbolResolver, TPDEMapperRef *outMapper,
+                           char **errorMessage) {
+  *outMapper = nullptr;
+  return reportUnavailable(errorMessage);
+}
+
+/* Stub: there is no mapper, that could be cloned */
+TPDEMapperRef TPDECloneMapper(TPDEMapperRef) { return nullptr; }
+
+/* Stub: there is no mapper to dispose */
+void TPDEDisposeMapper(TPDEMapperRef) {}
+
+/* Stub: there is no mapper to look up globals in */
+void *TPDEMapperLookupGlobal(TPDEMapperRef, LLVMValueRef) { return nullptr; }
 
 #endif
 

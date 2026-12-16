@@ -1,0 +1,289 @@
+// Std imports
+import "std/data/vector";
+import "std/io/file";
+
+// Own imports
+import "src/crc32";
+import "src/inflate";
+import "src/deflate";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// gzip (RFC 1952) compression and decompression, written in Spice. It needs no zlib: the DEFLATE coder (RFC 1951) and
+// the CRC-32 are part of the package. Data is passed around as Vector<byte>.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * CRC-32 of the given bytes, as stored in gzip trailers
+ */
+public f<unsigned int> gzipCrc32(const Vector<byte>& data) {
+    return crc32Of(data, 0l, data.getSize());
+}
+
+/**
+ * Compresses data to a gzip stream (one member, without file name, modification time 0, OS "unknown")
+ */
+public f<Vector<byte>> gzipCompress(const Vector<byte>& data) {
+    Vector<byte> out;
+    // Header: magic, method deflate, no flags, no mtime, no extra flags, OS unknown
+    const unsigned int[10] header = [0x1Fu, 0x8Bu, 8u, 0u, 0u, 0u, 0u, 0u, 0u, 255u];
+    for int i = 0; i < 10; i++ { out.pushBack(cast<byte>(header[i])); }
+    const Vector<byte> body = deflateRaw(data);
+    for unsigned long i = 0l; i < body.getSize(); i++ { out.pushBack(body[i]); }
+    const unsigned int crc = crc32Of(data, 0l, data.getSize());
+    const unsigned int size = cast<unsigned int>(data.getSize() & 0xFFFFFFFFl);
+    for int i = 0; i < 4; i++ { out.pushBack(cast<byte>((crc >> cast<unsigned int>(8 * i)) & 0xFFu)); }
+    for int i = 0; i < 4; i++ { out.pushBack(cast<byte>((size >> cast<unsigned int>(8 * i)) & 0xFFu)); }
+    return out;
+}
+
+/**
+ * Checks if the data starts with the gzip magic number
+ */
+public f<bool> gzipIsGzip(const Vector<byte>& data) {
+    return data.getSize() >= 2l && data[0] == cast<byte>(0x1F) && data[1] == cast<byte>(0x8B);
+}
+
+f<unsigned int> gzipReadUInt32(const Vector<byte>& data, unsigned long at) {
+    unsigned int value = 0u;
+    for int i = 3; i >= 0; i-- {
+        value = (value << 8u) | cast<unsigned int>(cast<int>(data[at + cast<unsigned long>(i)]));
+    }
+    return value;
+}
+
+/**
+ * Decompresses a gzip stream, which may consist of several members. The CRC-32 and size of every member are verified.
+ *
+ * @param data Compressed bytes
+ * @param out Receives the decompressed bytes (cleared first)
+ * @param error Receives a message if the data is invalid
+ * @param maxSize Upper limit for the decompressed size, 0 for none. Set it when handling untrusted data.
+ * @return True on success
+ */
+public f<bool> gzipDecompress(const Vector<byte>& data, Vector<byte>& out, String& error, unsigned long maxSize = 0l) {
+    out.clear();
+    const unsigned long n = data.getSize();
+    unsigned long pos = 0l;
+    bool first = true;
+    while pos < n {
+        // Trailing zero padding after the last member is tolerated, like gzip does
+        if !first && data[pos] == cast<byte>(0) { break; }
+        first = false;
+        if pos + 18l > n {
+            error = String("The gzip data is truncated");
+            return false;
+        }
+        if data[pos] != cast<byte>(0x1F) || data[pos + 1l] != cast<byte>(0x8B) {
+            error = String("Not a gzip stream (wrong magic number)");
+            return false;
+        }
+        if data[pos + 2l] != cast<byte>(8) {
+            error = String("Unsupported gzip compression method");
+            return false;
+        }
+        const int flags = cast<int>(data[pos + 3l]);
+        pos += 10l;
+        if (flags & 4) != 0 {
+            if pos + 2l > n {
+                error = String("The gzip data is truncated");
+                return false;
+            }
+            const unsigned long extra = cast<unsigned long>(cast<int>(data[pos])) | (cast<unsigned long>(cast<int>(data[pos + 1l])) << 8l);
+            pos += 2l + extra;
+        }
+        // File name (8) and comment (16) are zero-terminated
+        for int bit = 8; bit <= 16; bit *= 2 {
+            if (flags & bit) != 0 {
+                while pos < n && data[pos] != cast<byte>(0) { pos++; }
+                pos++;
+            }
+        }
+        if (flags & 2) != 0 { pos += 2l; }
+        if pos >= n {
+            error = String("The gzip data is truncated");
+            return false;
+        }
+
+        const unsigned long memberStart = out.getSize();
+        const unsigned long remaining = maxSize == 0l ? 0l : (maxSize > memberStart ? maxSize - memberStart : 1l);
+        Vector<byte> member;
+        const long end = inflateRaw(data, pos, member, remaining, error);
+        if end < 0l { return false; }
+        pos = cast<unsigned long>(end);
+        if pos + 8l > n {
+            error = String("The gzip data is truncated");
+            return false;
+        }
+        const unsigned int crc = gzipReadUInt32(data, pos);
+        const unsigned int size = gzipReadUInt32(data, pos + 4l);
+        pos += 8l;
+        if crc32Of(member, 0l, member.getSize()) != crc {
+            error = String("CRC-32 mismatch, the gzip data is corrupt");
+            return false;
+        }
+        if cast<unsigned int>(member.getSize() & 0xFFFFFFFFl) != size {
+            error = String("Size mismatch, the gzip data is corrupt");
+            return false;
+        }
+        for unsigned long i = 0l; i < member.getSize(); i++ { out.pushBack(member[i]); }
+        if maxSize != 0l && out.getSize() > maxSize {
+            error = String("Decompressed data exceeds the size limit");
+            return false;
+        }
+    }
+    if first {
+        error = String("The gzip data is empty");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Compresses data to a raw DEFLATE stream (RFC 1951), without gzip header and trailer. This is the format inside zip files,
+ * zlib streams and PNG images.
+ */
+public f<Vector<byte>> gzipDeflate(const Vector<byte>& data) {
+    return deflateRaw(data);
+}
+
+/**
+ * Decompresses a raw DEFLATE stream that starts at the given offset of the data.
+ *
+ * @param data Buffer that contains the stream
+ * @param start Offset of the first byte of the stream
+ * @param out Receives the decompressed bytes (cleared first)
+ * @param error Receives a message if the stream is invalid
+ * @param maxSize Upper limit for the decompressed size, 0 for none
+ * @return Offset of the first byte after the stream, or -1 on error
+ */
+public f<long> gzipInflate(const Vector<byte>& data, unsigned long start, Vector<byte>& out, String& error, unsigned long maxSize = 0l) {
+    out.clear();
+    return inflateRaw(data, start, out, maxSize, error);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Files and strings
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Reads a whole file as bytes. Returns false if it cannot be opened.
+ */
+public f<bool> gzipReadFile(string path, Vector<byte>& out) {
+    out.clear();
+    Result<File> opened = openFile(path, "rb");
+    if opened.isErr() { return false; }
+    File file = opened.unwrap();
+    while true {
+        const char c = file.readChar();
+        if file.isEOF() { break; }
+        out.pushBack(cast<byte>(c));
+    }
+    return file.close();
+}
+
+/**
+ * Writes bytes to a file, replacing it. Returns false if that fails.
+ */
+public f<bool> gzipWriteFile(string path, const Vector<byte>& data) {
+    Result<File> opened = openFile(path, "wb");
+    if opened.isErr() { return false; }
+    File file = opened.unwrap();
+    bool success = true;
+    for unsigned long i = 0l; i < data.getSize(); i++ {
+        if !file.write(cast<char>(data[i])) { success = false; break; }
+    }
+    return file.close() && success;
+}
+
+/**
+ * Bytes of a string
+ */
+public f<Vector<byte>> gzipBytesOf(const String& text) {
+    Vector<byte> bytes;
+    for unsigned long i = 0l; i < text.getLength(); i++ { bytes.pushBack(cast<byte>(text[i])); }
+    return bytes;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+f<bool> testGzipCrc32() {
+    assert gzipCrc32(gzipBytesOf(String("123456789"))) == 0xCBF43926u;
+    assert gzipCrc32(gzipBytesOf(String(""))) == 0u;
+    return true;
+}
+
+#[test]
+f<bool> testGzipRoundTrip() {
+    String text;
+    for int i = 0; i < 400; i++ {
+        text.append("The quick brown fox jumps over the lazy dog. ");
+        text.append(cast<char>(65 + (i * 7) % 26));
+    }
+    const Vector<byte> input = gzipBytesOf(text);
+    const Vector<byte> packed = gzipCompress(input);
+    assert gzipIsGzip(packed);
+    assert packed.getSize() < input.getSize() / 4l;
+    Vector<byte> output;
+    String error;
+    assert gzipDecompress(packed, output, error);
+    assert output == input;
+    return true;
+}
+
+#[test]
+f<bool> testGzipEmptyAndBinary() {
+    String error;
+    Vector<byte> output;
+    const Vector<byte> empty;
+    assert gzipDecompress(gzipCompress(empty), output, error);
+    assert output.getSize() == 0l;
+
+    // All byte values and a pseudo random sequence that does not compress
+    Vector<byte> binary;
+    unsigned int state = 12345u;
+    for int i = 0; i < 5000; i++ {
+        state = state * 1103515245u + 12345u;
+        binary.pushBack(cast<byte>((state >> 16u) & 0xFFu));
+    }
+    assert gzipDecompress(gzipCompress(binary), output, error);
+    assert output == binary;
+    return true;
+}
+
+#[test]
+f<bool> testGzipRawDeflate() {
+    const Vector<byte> input = gzipBytesOf(String("raw raw raw raw raw deflate deflate deflate"));
+    const Vector<byte> raw = gzipDeflate(input);
+    Vector<byte> output;
+    String error;
+    assert gzipInflate(raw, 0l, output, error) == cast<long>(raw.getSize());
+    assert output == input;
+    return true;
+}
+
+#[test]
+f<bool> testGzipCorruption() {
+    const Vector<byte> input = gzipBytesOf(String("hello hello hello hello hello"));
+    Vector<byte> packed = gzipCompress(input);
+    Vector<byte> output;
+    String error;
+
+    // Wrong CRC
+    packed[packed.getSize() - 6l] = cast<byte>(cast<int>(packed[packed.getSize() - 6l]) ^ 1);
+    assert !gzipDecompress(packed, output, error);
+    // Truncated
+    Vector<byte> cut = gzipCompress(input);
+    cut.popBack();
+    cut.popBack();
+    cut.popBack();
+    assert !gzipDecompress(cut, output, error);
+    // Not gzip
+    assert !gzipDecompress(input, output, error);
+    // Size limit
+    assert !gzipDecompress(gzipCompress(input), output, error, 10l);
+    assert gzipDecompress(gzipCompress(input), output, error, 100l);
+    return true;
+}

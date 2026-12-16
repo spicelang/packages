@@ -8,6 +8,11 @@
       - any-glob-to-any-file:
           - 'packages/gtk4/**/*'
 
+'gzip':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/gzip/**/*'
+
 'libcurl':
   - changed-files:
       - any-glob-to-any-file:
@@ -43,6 +48,16 @@
       - any-glob-to-any-file:
           - 'packages/sqlite/**/*'
 
+'tar':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/tar/**/*'
+
+'targz':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/targz/**/*'
+
 'template':
   - changed-files:
       - any-glob-to-any-file:
@@ -52,6 +67,11 @@
   - changed-files:
       - any-glob-to-any-file:
           - 'packages/tpde/**/*'
+
+'zip':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'packages/zip/**/*'
 
 'documentation':
   - changed-files:

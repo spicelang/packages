@@ -1,0 +1,38 @@
+// Std imports
+import "std/data/vector";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CRC-32 (IEEE 802.3, polynomial 0xEDB88320), as used by gzip
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Builds the lookup table of the CRC-32
+ */
+f<Vector<unsigned int>> crc32Table() {
+    Vector<unsigned int> table;
+    for int n = 0; n < 256; n++ {
+        unsigned int c = cast<unsigned int>(n);
+        for int k = 0; k < 8; k++ {
+            if (c & 1u) != 0u {
+                c = 0xEDB88320u ^ (c >> 1u);
+            } else {
+                c = c >> 1u;
+            }
+        }
+        table.pushBack(c);
+    }
+    return table;
+}
+
+/**
+ * CRC-32 of the bytes in [from, to)
+ */
+public f<unsigned int> crc32Of(const Vector<byte>& data, unsigned long from, unsigned long to) {
+    const Vector<unsigned int> table = crc32Table();
+    unsigned int crc = 0xFFFFFFFFu;
+    for unsigned long i = from; i < to; i++ {
+        const unsigned int index = (crc ^ cast<unsigned int>(cast<int>(data[i]))) & 0xFFu;
+        crc = table[index] ^ (crc >> 8u);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}

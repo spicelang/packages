@@ -1,0 +1,336 @@
+// Std imports
+import "std/data/vector";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DEFLATE decompression (RFC 1951), modeled after zlib's reference decoder "puff"
+// ---------------------------------------------------------------------------------------------------------------------
+
+const int INFLATE_MAX_BITS = 15;
+
+f<int> tblLengthBase(int i) {
+    const int[29] table = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    return table[i];
+}
+
+f<int> tblLengthExtra(int i) {
+    const int[29] table = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    return table[i];
+}
+
+f<int> tblDistBase(int i) {
+    const int[30] table = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    return table[i];
+}
+
+f<int> tblDistExtra(int i) {
+    const int[30] table = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    return table[i];
+}
+
+f<int> tblCodeLengthOrder(int i) {
+    const int[19] table = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    return table[i];
+}
+
+/**
+ * Canonical Huffman code: number of codes per length and the symbols ordered by code
+ */
+type Huffman struct {
+    Vector<int> count
+    Vector<int> symbol
+}
+
+/**
+ * Reader state: position in the input and the bit buffer (least significant bit first)
+ */
+type InflateState struct {
+    unsigned long pos
+    int bitBuf
+    int bitCount
+    bool failed
+    String error
+}
+
+f<int> inflateBits(InflateState& st, const Vector<byte>& src, int need) {
+    int val = st.bitBuf;
+    while st.bitCount < need {
+        if st.pos >= src.getSize() {
+            st.failed = true;
+            st.error = String("Unexpected end of the compressed data");
+            return 0;
+        }
+        val |= cast<int>(src[st.pos]) << st.bitCount;
+        st.pos++;
+        st.bitCount += 8;
+    }
+    st.bitBuf = val >> need;
+    st.bitCount -= need;
+    return val & ((1 << need) - 1);
+}
+
+/**
+ * Builds the decoding tables from code lengths. Returns false for an over-subscribed code. Incomplete codes are only
+ * valid in the special cases of a single (or no) distance code, which the callers permit.
+ */
+f<bool> inflateBuild(Huffman& h, const Vector<int>& lengths, int n, bool allowIncomplete) {
+    h.count.clear();
+    h.symbol.clear();
+    for int i = 0; i <= INFLATE_MAX_BITS; i++ { h.count.pushBack(0); }
+    for int s = 0; s < n; s++ { h.count[lengths[s]] = h.count[lengths[s]] + 1; }
+    h.symbol.reserve(cast<unsigned long>(n));
+    for int i = 0; i < n; i++ { h.symbol.pushBack(0); }
+    if h.count[0] == n { return true; }
+
+    int left = 1;
+    for int len = 1; len <= INFLATE_MAX_BITS; len++ {
+        left <<= 1;
+        left -= h.count[len];
+        if left < 0 { return false; }
+    }
+    if left > 0 && !allowIncomplete { return false; }
+
+    Vector<int> offs;
+    for int i = 0; i <= INFLATE_MAX_BITS + 1; i++ { offs.pushBack(0); }
+    for int len = 1; len < INFLATE_MAX_BITS; len++ { offs[len + 1] = offs[len] + h.count[len]; }
+    for int s = 0; s < n; s++ {
+        if lengths[s] != 0 {
+            h.symbol[offs[lengths[s]]] = s;
+            offs[lengths[s]] = offs[lengths[s]] + 1;
+        }
+    }
+    return true;
+}
+
+/**
+ * Decodes one symbol, or returns -1 if the code is invalid
+ */
+f<int> inflateDecode(InflateState& st, const Vector<byte>& src, const Huffman& h) {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    for int len = 1; len <= INFLATE_MAX_BITS; len++ {
+        code |= inflateBits(st, src, 1);
+        if st.failed { return -1; }
+        const int count = h.count[len];
+        if code - count < first { return h.symbol[index + (code - first)]; }
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    st.failed = true;
+    st.error = String("Invalid Huffman code in the compressed data");
+    return -1;
+}
+
+/**
+ * Decodes the literal/length and distance symbols of one block
+ */
+f<bool> inflateCodes(InflateState& st, const Vector<byte>& src, Vector<byte>& out, const Huffman& lit, const Huffman& dist, unsigned long maxSize) {
+    while true {
+        int sym = inflateDecode(st, src, lit);
+        if st.failed { return false; }
+        if sym < 256 {
+            out.pushBack(cast<byte>(sym));
+        } else if sym == 256 {
+            return true;
+        } else {
+            sym -= 257;
+            if sym >= 29 {
+                st.failed = true;
+                st.error = String("Invalid length symbol in the compressed data");
+                return false;
+            }
+            const int len = tblLengthBase(sym) + inflateBits(st, src, tblLengthExtra(sym));
+            const int dsym = inflateDecode(st, src, dist);
+            if st.failed { return false; }
+            if dsym >= 30 {
+                st.failed = true;
+                st.error = String("Invalid distance symbol in the compressed data");
+                return false;
+            }
+            const unsigned long distance = cast<unsigned long>(tblDistBase(dsym) + inflateBits(st, src, tblDistExtra(dsym)));
+            if st.failed { return false; }
+            if distance > out.getSize() {
+                st.failed = true;
+                st.error = String("Back reference before the start of the data");
+                return false;
+            }
+            for int i = 0; i < len; i++ {
+                const byte b = out[out.getSize() - distance];
+                out.pushBack(b);
+            }
+        }
+        if maxSize != 0l && out.getSize() > maxSize {
+            st.failed = true;
+            st.error = String("Decompressed data exceeds the size limit");
+            return false;
+        }
+    }
+    return true;
+}
+
+f<bool> inflateStored(InflateState& st, const Vector<byte>& src, Vector<byte>& out) {
+    // Drop the remaining bits of the current byte
+    st.bitBuf = 0;
+    st.bitCount = 0;
+    if st.pos + 4l > src.getSize() {
+        st.failed = true;
+        st.error = String("Unexpected end of the compressed data");
+        return false;
+    }
+    const int len = cast<int>(src[st.pos]) | (cast<int>(src[st.pos + 1l]) << 8);
+    const int nlen = cast<int>(src[st.pos + 2l]) | (cast<int>(src[st.pos + 3l]) << 8);
+    st.pos += 4l;
+    if (len ^ 0xFFFF) != nlen {
+        st.failed = true;
+        st.error = String("Corrupt stored block in the compressed data");
+        return false;
+    }
+    if st.pos + cast<unsigned long>(len) > src.getSize() {
+        st.failed = true;
+        st.error = String("Unexpected end of the compressed data");
+        return false;
+    }
+    for int i = 0; i < len; i++ {
+        out.pushBack(src[st.pos]);
+        st.pos++;
+    }
+    return true;
+}
+
+f<bool> inflateFixed(InflateState& st, const Vector<byte>& src, Vector<byte>& out, unsigned long maxSize) {
+    Vector<int> lengths;
+    for int i = 0; i < 288; i++ {
+        lengths.pushBack(i < 144 ? 8 : (i < 256 ? 9 : (i < 280 ? 7 : 8)));
+    }
+    Huffman lit;
+    const bool litOk = inflateBuild(lit, lengths, 288, false);
+    Vector<int> dlengths;
+    for int i = 0; i < 30; i++ { dlengths.pushBack(5); }
+    Huffman dist;
+    const bool distOk = inflateBuild(dist, dlengths, 30, true);
+    assert litOk && distOk;
+    return inflateCodes(st, src, out, lit, dist, maxSize);
+}
+
+f<bool> inflateDynamic(InflateState& st, const Vector<byte>& src, Vector<byte>& out, unsigned long maxSize) {
+    const int nlen = inflateBits(st, src, 5) + 257;
+    const int ndist = inflateBits(st, src, 5) + 1;
+    const int ncode = inflateBits(st, src, 4) + 4;
+    if st.failed { return false; }
+    if nlen > 286 || ndist > 30 {
+        st.failed = true;
+        st.error = String("Invalid dynamic block header");
+        return false;
+    }
+
+    Vector<int> lengths;
+    for int i = 0; i < 19; i++ { lengths.pushBack(0); }
+    for int i = 0; i < ncode; i++ { lengths[tblCodeLengthOrder(i)] = inflateBits(st, src, 3); }
+    if st.failed { return false; }
+    Huffman lencode;
+    if !inflateBuild(lencode, lengths, 19, false) {
+        st.failed = true;
+        st.error = String("Invalid code length code");
+        return false;
+    }
+
+    Vector<int> all;
+    for int i = 0; i < nlen + ndist; i++ { all.pushBack(0); }
+    int index = 0;
+    while index < nlen + ndist {
+        int sym = inflateDecode(st, src, lencode);
+        if st.failed { return false; }
+        if sym < 16 {
+            all[index] = sym;
+            index++;
+        } else {
+            int prev = 0;
+            int repeat = 0;
+            if sym == 16 {
+                if index == 0 {
+                    st.failed = true;
+                    st.error = String("Invalid repeat in the code lengths");
+                    return false;
+                }
+                prev = all[index - 1];
+                repeat = 3 + inflateBits(st, src, 2);
+            } else if sym == 17 {
+                repeat = 3 + inflateBits(st, src, 3);
+            } else {
+                repeat = 11 + inflateBits(st, src, 7);
+            }
+            if st.failed { return false; }
+            if index + repeat > nlen + ndist {
+                st.failed = true;
+                st.error = String("Too many code lengths");
+                return false;
+            }
+            for int i = 0; i < repeat; i++ {
+                all[index] = prev;
+                index++;
+            }
+        }
+    }
+    if all[256] == 0 {
+        st.failed = true;
+        st.error = String("Missing end-of-block code");
+        return false;
+    }
+
+    Vector<int> litLengths;
+    for int i = 0; i < nlen; i++ { litLengths.pushBack(all[i]); }
+    Vector<int> distLengths;
+    for int i = 0; i < ndist; i++ { distLengths.pushBack(all[nlen + i]); }
+    Huffman lit;
+    Huffman dist;
+    // A lone length code is allowed for both, as zlib does
+    if !inflateBuild(lit, litLengths, nlen, true) || !inflateBuild(dist, distLengths, ndist, true) {
+        st.failed = true;
+        st.error = String("Invalid Huffman code lengths");
+        return false;
+    }
+    return inflateCodes(st, src, out, lit, dist, maxSize);
+}
+
+/**
+ * Inflates the raw DEFLATE stream that starts at src[start]. Returns the position after the stream, or -1 on error with
+ * the message in the error parameter. maxSize == 0 means no limit.
+ */
+public f<long> inflateRaw(const Vector<byte>& src, unsigned long start, Vector<byte>& out, unsigned long maxSize, String& error) {
+    InflateState st;
+    st.pos = start;
+    st.bitBuf = 0;
+    st.bitCount = 0;
+    st.failed = false;
+    bool last = false;
+    while !last {
+        last = inflateBits(st, src, 1) == 1;
+        const int blockType = inflateBits(st, src, 2);
+        if st.failed {
+            error = st.error;
+            return -1l;
+        }
+        bool ok = false;
+        if blockType == 0 {
+            ok = inflateStored(st, src, out);
+        } else if blockType == 1 {
+            ok = inflateFixed(st, src, out, maxSize);
+        } else if blockType == 2 {
+            ok = inflateDynamic(st, src, out, maxSize);
+        } else {
+            st.failed = true;
+            st.error = String("Invalid block type in the compressed data");
+        }
+        if !ok || st.failed {
+            error = st.error;
+            return -1l;
+        }
+        if maxSize != 0l && out.getSize() > maxSize {
+            error = String("Decompressed data exceeds the size limit");
+            return -1l;
+        }
+    }
+    return cast<long>(st.pos);
+}

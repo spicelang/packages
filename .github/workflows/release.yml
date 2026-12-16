@@ -11,6 +11,7 @@ on:
         options:
           - github
           - gtk4
+          - gzip
           - libcurl
           - llvm
           - manifest
@@ -18,8 +19,11 @@ on:
           - postgres
           - semver
           - sqlite
+          - tar
+          - targz
           - template
           - tpde
+          - zip
       notes:
         description: Release notes (default - the commits that touched the package since its previous release)
         required: false

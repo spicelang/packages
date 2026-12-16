@@ -1,0 +1,649 @@
+// Std imports
+import "std/data/vector";
+import "std/io/dir";
+import "std/io/file";
+import "std/os/filesystem";
+
+// Own imports
+import "@/spice_packages/gzip/gzip" as gz;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// zip archives, written in Spice. Archives are handled as Vector<byte> in memory; zipPackDirectory and zipExtract work
+// with files and directories.
+//
+// Supported: the methods "stored" and "deflate", UTF-8 names, Unix permissions and DOS modification times, entries that use
+// data descriptors. Not supported: encryption, ZIP64 (archives and entries of 4 GiB or more, or 65535 entries or more),
+// multi-disk archives and other compression methods. Symbolic links in archives are skipped.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const unsigned int ZIP_LOCAL_SIG = 0x04034B50u;
+const unsigned int ZIP_CENTRAL_SIG = 0x02014B50u;
+const unsigned int ZIP_END_SIG = 0x06054B50u;
+const int ZIP_STORED = 0;
+const int ZIP_DEFLATED = 8;
+
+/**
+ * One file or directory of an archive
+ */
+public type ZipEntry struct {
+    public String path
+    public Vector<byte> data
+    public int mode = 420       // 0644
+    public long mtime = 0l      // Seconds since the Unix epoch, UTC. Zip stores 2 s resolution from 1980 on
+    public bool isDirectory = false
+}
+
+public p ZipEntry.ctor() {}
+
+public p ZipEntry.dtor() {}
+
+/**
+ * Creates a regular file entry
+ */
+public f<ZipEntry> zipFile(const String& path, const Vector<byte>& data, int mode = 420) {
+    ZipEntry entry;
+    entry.path = path;
+    entry.data = data;
+    entry.mode = mode;
+    return entry;
+}
+
+/**
+ * Creates a directory entry
+ */
+public f<ZipEntry> zipDirectory(const String& path, int mode = 493) {
+    ZipEntry entry;
+    entry.path = path;
+    entry.mode = mode;
+    entry.isDirectory = true;
+    return entry;
+}
+
+/**
+ * Checks if the path is safe to extract below a destination directory: it is relative, contains no `..` component, no
+ * backslash and no NUL byte, and is not empty.
+ */
+public f<bool> zipIsSafePath(const String& path) {
+    if path.isEmpty() || path[0] == '/' { return false; }
+    unsigned long start = 0l;
+    const unsigned long len = path.getLength();
+    for unsigned long i = 0l; i <= len; i++ {
+        if i < len && (path[i] == '\\' || path[i] == cast<char>(0)) { return false; }
+        if i == len || path[i] == '/' {
+            if i - start == 2l && path[start] == '.' && path[start + 1l] == '.' { return false; }
+            start = i + 1l;
+        }
+    }
+    // Drive letters like C:
+    if len >= 2l && path[1] == ':' { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Little-endian fields and DOS timestamps
+// ---------------------------------------------------------------------------------------------------------------------
+
+p zipPut16(Vector<byte>& out, int value) {
+    out.pushBack(cast<byte>(value & 0xFF));
+    out.pushBack(cast<byte>((value >> 8) & 0xFF));
+}
+
+p zipPut32(Vector<byte>& out, unsigned int value) {
+    for int i = 0; i < 4; i++ { out.pushBack(cast<byte>((value >> cast<unsigned int>(8 * i)) & 0xFFu)); }
+}
+
+f<int> zipGet16(const Vector<byte>& data, unsigned long at) {
+    return cast<int>(data[at]) | (cast<int>(data[at + 1l]) << 8);
+}
+
+f<unsigned int> zipGet32(const Vector<byte>& data, unsigned long at) {
+    unsigned int value = 0u;
+    for int i = 3; i >= 0; i-- { value = (value << 8u) | cast<unsigned int>(cast<int>(data[at + cast<unsigned long>(i)])); }
+    return value;
+}
+
+/**
+ * Days since 1970-01-01 of a civil date (proleptic Gregorian calendar)
+ */
+f<long> zipDaysFromCivil(long year, long month, long day) {
+    const long y = month <= 2l ? year - 1l : year;
+    const long era = y / 400l;
+    const long yoe = y - era * 400l;
+    const long doy = (153l * (month + (month > 2l ? -3l : 9l)) + 2l) / 5l + day - 1l;
+    const long doe = yoe * 365l + yoe / 4l - yoe / 100l + doy;
+    return era * 146097l + doe - 719468l;
+}
+
+/**
+ * Converts a Unix time to the DOS time (low 16 bits) and date (high 16 bits) of zip. Times outside of 1980 to 2107 are
+ * clamped.
+ */
+f<unsigned int> zipToDosTime(long unixTime) {
+    long t = unixTime;
+    if t < 315532800l { t = 315532800l; }
+    if t > 4354819198l { t = 4354819198l; }
+    const long days = t / 86400l;
+    const long secs = t % 86400l;
+    // Civil date from the day count
+    const long z = days + 719468l;
+    const long era = z / 146097l;
+    const long doe = z - era * 146097l;
+    const long yoe = (doe - doe / 1460l + doe / 36524l - doe / 146096l) / 365l;
+    const long doy = doe - (365l * yoe + yoe / 4l - yoe / 100l);
+    const long mp = (5l * doy + 2l) / 153l;
+    const long day = doy - (153l * mp + 2l) / 5l + 1l;
+    const long month = mp < 10l ? mp + 3l : mp - 9l;
+    const long year = yoe + era * 400l + (month <= 2l ? 1l : 0l);
+    const long dosTime = ((secs / 3600l) << 11l) | (((secs % 3600l) / 60l) << 5l) | ((secs % 60l) / 2l);
+    const long dosDate = ((year - 1980l) << 9l) | (month << 5l) | day;
+    return cast<unsigned int>((dosDate << 16l) | dosTime);
+}
+
+f<long> zipFromDosTime(int dosTime, int dosDate) {
+    const long year = cast<long>((dosDate >> 9) & 0x7F) + 1980l;
+    const long month = cast<long>((dosDate >> 5) & 0xF);
+    const long day = cast<long>(dosDate & 0x1F);
+    if month < 1l || month > 12l || day < 1l { return 0l; }
+    const long secs = cast<long>((dosTime >> 11) & 0x1F) * 3600l + cast<long>((dosTime >> 5) & 0x3F) * 60l + cast<long>(dosTime & 0x1F) * 2l;
+    return zipDaysFromCivil(year, month, day) * 86400l + secs;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Writes the entries to a zip archive. Every file is deflated, unless that does not make it smaller.
+ *
+ * @param entries Files and directories, in the order of the archive
+ * @param out Receives the archive (cleared first)
+ * @param error Receives a message on failure
+ * @return True on success. It fails for 65535 entries or more, files of 4 GiB or more and empty paths.
+ */
+public f<bool> zipPack(const Vector<ZipEntry>& entries, Vector<byte>& out, String& error) {
+    out.clear();
+    if entries.getSize() >= 65535l {
+        error = String("Too many entries for a zip archive without ZIP64");
+        return false;
+    }
+    Vector<byte> central;
+    for unsigned long e = 0l; e < entries.getSize(); e++ {
+        const ZipEntry& entry = entries[e];
+        String path = entry.path;
+        if entry.isDirectory && !path.endsWith("/") { path.append('/'); }
+        if path.isEmpty() || path.getLength() > 65535l {
+            error = String("Invalid path in the zip entry");
+            return false;
+        }
+        const unsigned long size = entry.isDirectory ? 0l : entry.data.getSize();
+        if size >= 0xFFFFFFFFl || out.getSize() >= 0xFFFFFFFFl - size {
+            error = String("The zip archive would exceed 4 GiB (ZIP64 is not supported)");
+            return false;
+        }
+
+        Vector<byte> deflated;
+        int method = ZIP_STORED;
+        if size > 0l {
+            deflated = gz::gzipDeflate(entry.data);
+            if deflated.getSize() < size { method = ZIP_DEFLATED; }
+        }
+        const unsigned int crc = entry.isDirectory ? 0u : gz::gzipCrc32(entry.data);
+        const unsigned long stored = method == ZIP_DEFLATED ? deflated.getSize() : size;
+        const unsigned int dos = zipToDosTime(entry.mtime);
+        const unsigned long offset = out.getSize();
+        // The type bits of the Unix mode: directory or regular file
+        const unsigned int unixMode = cast<unsigned int>((entry.isDirectory ? 0o040000 : 0o100000) | (entry.mode & 0o7777));
+
+        // Local file header
+        zipPut32(out, ZIP_LOCAL_SIG);
+        zipPut16(out, 20);
+        zipPut16(out, 0x0800);
+        zipPut16(out, method);
+        zipPut16(out, cast<int>(dos & 0xFFFFu));
+        zipPut16(out, cast<int>(dos >> 16u));
+        zipPut32(out, crc);
+        zipPut32(out, cast<unsigned int>(stored));
+        zipPut32(out, cast<unsigned int>(size));
+        zipPut16(out, cast<int>(path.getLength()));
+        zipPut16(out, 0);
+        for unsigned long i = 0l; i < path.getLength(); i++ { out.pushBack(cast<byte>(path[i])); }
+        if method == ZIP_DEFLATED {
+            for unsigned long i = 0l; i < deflated.getSize(); i++ { out.pushBack(deflated[i]); }
+        } else {
+            for unsigned long i = 0l; i < size; i++ { out.pushBack(entry.data[i]); }
+        }
+
+        // Central directory header; version made by 3.x means Unix, so the external attributes carry the mode
+        zipPut32(central, ZIP_CENTRAL_SIG);
+        zipPut16(central, 0x0314);
+        zipPut16(central, 20);
+        zipPut16(central, 0x0800);
+        zipPut16(central, method);
+        zipPut16(central, cast<int>(dos & 0xFFFFu));
+        zipPut16(central, cast<int>(dos >> 16u));
+        zipPut32(central, crc);
+        zipPut32(central, cast<unsigned int>(stored));
+        zipPut32(central, cast<unsigned int>(size));
+        zipPut16(central, cast<int>(path.getLength()));
+        zipPut16(central, 0);
+        zipPut16(central, 0);
+        zipPut16(central, 0);
+        zipPut16(central, 0);
+        zipPut32(central, (unixMode << 16u) | (entry.isDirectory ? 0x10u : 0u));
+        zipPut32(central, cast<unsigned int>(offset));
+        for unsigned long i = 0l; i < path.getLength(); i++ { central.pushBack(cast<byte>(path[i])); }
+    }
+    if out.getSize() + central.getSize() + 22l >= 0xFFFFFFFFl {
+        error = String("The zip archive would exceed 4 GiB (ZIP64 is not supported)");
+        return false;
+    }
+    const unsigned long centralOffset = out.getSize();
+    for unsigned long i = 0l; i < central.getSize(); i++ { out.pushBack(central[i]); }
+    zipPut32(out, ZIP_END_SIG);
+    zipPut16(out, 0);
+    zipPut16(out, 0);
+    zipPut16(out, cast<int>(entries.getSize()));
+    zipPut16(out, cast<int>(entries.getSize()));
+    zipPut32(out, cast<unsigned int>(central.getSize()));
+    zipPut32(out, cast<unsigned int>(centralOffset));
+    zipPut16(out, 0);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Reads the entries of a zip archive, using its central directory. Regular files and directories are returned; symbolic
+ * links are skipped. Paths are not checked: use zipIsSafePath before writing entries to disk. The CRC-32 and the size of every
+ * file are verified.
+ *
+ * @param data The archive
+ * @param entries Receives the entries (cleared first)
+ * @param error Receives a message on failure
+ * @param maxSize Limit for the total size of all unpacked files, 0 for none. Set it for untrusted archives.
+ * @return True on success
+ */
+public f<bool> zipUnpack(const Vector<byte>& data, Vector<ZipEntry>& entries, String& error, unsigned long maxSize = 0l) {
+    entries.clear();
+    const unsigned long n = data.getSize();
+    if n < 22l {
+        error = String("Not a zip archive (too short)");
+        return false;
+    }
+
+    // The end of central directory record is at the end, followed by a comment of up to 65535 bytes
+    long endPos = -1l;
+    unsigned long scan = n - 22l;
+    const unsigned long limit = n > 22l + 65535l ? n - 22l - 65535l : 0l;
+    while true {
+        if zipGet32(data, scan) == ZIP_END_SIG {
+            endPos = cast<long>(scan);
+            break;
+        }
+        if scan == limit { break; }
+        scan--;
+    }
+    if endPos < 0l {
+        error = String("Not a zip archive (no end of central directory)");
+        return false;
+    }
+    const unsigned long end = cast<unsigned long>(endPos);
+    const int count = zipGet16(data, end + 10l);
+    const unsigned long centralSize = cast<unsigned long>(zipGet32(data, end + 12l));
+    const unsigned long centralOffset = cast<unsigned long>(zipGet32(data, end + 16l));
+    if zipGet16(data, end + 4l) != 0 || zipGet16(data, end + 6l) != 0 || zipGet16(data, end + 8l) != count {
+        error = String("Multi-disk zip archives are not supported");
+        return false;
+    }
+    if count == 0xFFFF || centralOffset == 0xFFFFFFFFl || centralSize == 0xFFFFFFFFl {
+        error = String("ZIP64 archives are not supported");
+        return false;
+    }
+    if centralOffset + centralSize > end {
+        error = String("Invalid central directory in the zip archive");
+        return false;
+    }
+
+    unsigned long total = 0l;
+    unsigned long pos = centralOffset;
+    for int e = 0; e < count; e++ {
+        if pos + 46l > n || zipGet32(data, pos) != ZIP_CENTRAL_SIG {
+            error = String("Invalid central directory entry in the zip archive");
+            return false;
+        }
+        const int madeBy = zipGet16(data, pos + 4l);
+        const int flags = zipGet16(data, pos + 8l);
+        const int method = zipGet16(data, pos + 10l);
+        const int dosTime = zipGet16(data, pos + 12l);
+        const int dosDate = zipGet16(data, pos + 14l);
+        const unsigned int crc = zipGet32(data, pos + 16l);
+        const unsigned long compressedSize = cast<unsigned long>(zipGet32(data, pos + 20l));
+        const unsigned long size = cast<unsigned long>(zipGet32(data, pos + 24l));
+        const unsigned long nameLen = cast<unsigned long>(zipGet16(data, pos + 28l));
+        const unsigned long extraLen = cast<unsigned long>(zipGet16(data, pos + 30l));
+        const unsigned long commentLen = cast<unsigned long>(zipGet16(data, pos + 32l));
+        const unsigned int externalAttrs = zipGet32(data, pos + 38l);
+        const unsigned long localOffset = cast<unsigned long>(zipGet32(data, pos + 42l));
+        if pos + 46l + nameLen + extraLen + commentLen > n {
+            error = String("Invalid central directory entry in the zip archive");
+            return false;
+        }
+        String name;
+        for unsigned long i = 0l; i < nameLen; i++ { name.append(cast<char>(data[pos + 46l + i])); }
+        pos += 46l + nameLen + extraLen + commentLen;
+
+        if (flags & 1) != 0 {
+            error = String("Encrypted zip entries are not supported: ") + name;
+            return false;
+        }
+        if compressedSize == 0xFFFFFFFFl || size == 0xFFFFFFFFl || localOffset == 0xFFFFFFFFl {
+            error = String("ZIP64 entries are not supported: ") + name;
+            return false;
+        }
+
+        // Unix mode from the external attributes, if the archive was made on Unix
+        const bool unix = (madeBy >> 8) == 3;
+        const int unixMode = unix ? cast<int>(externalAttrs >> 16u) : 0;
+        if (unixMode & 0o170000) == 0o120000 { continue; }
+        const bool isDir = name.endsWith("/") || (unixMode & 0o170000) == 0o040000;
+
+        ZipEntry entry;
+        entry.path = name;
+        while entry.path.endsWith("/") && entry.path.getLength() > 1l {
+            entry.path = entry.path.getSubstring(0l, cast<long>(entry.path.getLength()) - 1l);
+        }
+        entry.isDirectory = isDir;
+        entry.mode = unix && (unixMode & 0o7777) != 0 ? (unixMode & 0o7777) : (isDir ? 493 : 420);
+        entry.mtime = zipFromDosTime(dosTime, dosDate);
+
+        if !isDir {
+            if maxSize != 0l && (size > maxSize || total > maxSize - size) {
+                error = String("Unpacked data exceeds the size limit");
+                return false;
+            }
+            // Position of the data: after the local header, whose name and extra field can differ from the central one
+            if localOffset + 30l > n || zipGet32(data, localOffset) != ZIP_LOCAL_SIG {
+                error = String("Invalid local header in the zip archive: ") + name;
+                return false;
+            }
+            const unsigned long dataStart = localOffset + 30l + cast<unsigned long>(zipGet16(data, localOffset + 26l)) + cast<unsigned long>(zipGet16(data, localOffset + 28l));
+            if dataStart + compressedSize > n {
+                error = String("The zip archive is truncated: ") + name;
+                return false;
+            }
+            if method == ZIP_STORED {
+                if compressedSize != size {
+                    error = String("Size mismatch in the zip archive: ") + name;
+                    return false;
+                }
+                for unsigned long i = 0l; i < size; i++ { entry.data.pushBack(data[dataStart + i]); }
+            } else if method == ZIP_DEFLATED {
+                // The limit is the declared size plus one, so a lying size field cannot inflate more
+                String inflateError;
+                const long streamEnd = gz::gzipInflate(data, dataStart, entry.data, inflateError, size + 1l);
+                if streamEnd < 0l {
+                    error = inflateError + String(": ") + name;
+                    return false;
+                }
+                if cast<unsigned long>(streamEnd) > dataStart + compressedSize {
+                    error = String("Compressed data overruns its entry in the zip archive: ") + name;
+                    return false;
+                }
+            } else {
+                error = String("Unsupported compression method in the zip archive: ") + name;
+                return false;
+            }
+            if entry.data.getSize() != size {
+                error = String("Size mismatch in the zip archive: ") + name;
+                return false;
+            }
+            if gz::gzipCrc32(entry.data) != crc {
+                error = String("CRC-32 mismatch in the zip archive: ") + name;
+                return false;
+            }
+            total += size;
+        }
+        entries.pushBack(entry);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Directories
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Packs a directory, with all files and subdirectories, into a zip archive. The entries are stored relative to the
+ * directory. Files get the mode 0644, or 0755 if they are executable, and the modification time of the archive format's
+ * epoch (1980-01-01), so the same input gives the same archive. Symbolic links are followed for files, and stored as
+ * empty directories for directories.
+ *
+ * @param sourceDir Directory to pack
+ * @param archivePath Archive to write, replacing an existing file
+ * @param error Receives a message on failure
+ * @return True on success
+ */
+public f<bool> zipPackDirectory(string sourceDir, string archivePath, String& error) {
+    if !dirExists(sourceDir) {
+        error = String("The source is not a directory");
+        return false;
+    }
+    Result<Vector<String>> listed = listDirRecursive(sourceDir);
+    if listed.isErr() {
+        error = String("Could not read the source directory");
+        return false;
+    }
+    const Vector<String> names = listed.unwrap();
+
+    Vector<ZipEntry> entries;
+    for unsigned long i = 0l; i < names.getSize(); i++ {
+        const String full = String(sourceDir) + String("/") + names[i];
+        if dirExists(full.getRaw()) {
+            entries.pushBack(zipDirectory(names[i]));
+        } else {
+            Vector<byte> content;
+            if !gz::gzipReadFile(full.getRaw(), content) {
+                error = String("Could not read ") + full;
+                return false;
+            }
+            entries.pushBack(zipFile(names[i], content, isFileExecutable(full.getRaw()) ? 493 : 420));
+        }
+    }
+
+    Vector<byte> archive;
+    if !zipPack(entries, archive, error) { return false; }
+    if !gz::gzipWriteFile(archivePath, archive) {
+        error = String("Could not write the archive");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Strips leading "./" components. Returns an empty string for the root entry ".".
+ */
+f<String> zipNormalize(const String& path) {
+    String normalized = path;
+    while normalized.startsWith("./") { normalized = normalized.getSubstring(2l, cast<long>(normalized.getLength())); }
+    if normalized == String(".") { return String(""); }
+    return normalized;
+}
+
+/**
+ * Extracts a zip archive into a directory, which is created if needed. Existing files are overwritten.
+ *
+ * Entries with absolute paths or `..` components make the extraction fail before anything is written. Symbolic links in
+ * the archive are skipped. Only the permission bits rwxrwxrwx of the entries are applied.
+ *
+ * @param archivePath The archive
+ * @param destDir Directory to extract into
+ * @param error Receives a message on failure
+ * @param maxSize Limit for the total unpacked size in bytes, 0 for none. Set it for untrusted archives.
+ * @return True on success
+ */
+public f<bool> zipExtract(string archivePath, string destDir, String& error, unsigned long maxSize = 0l) {
+    Vector<byte> archive;
+    if !gz::gzipReadFile(archivePath, archive) {
+        error = String("Could not read the archive");
+        return false;
+    }
+    Vector<ZipEntry> entries;
+    if !zipUnpack(archive, entries, error, maxSize) { return false; }
+
+    // Check all paths first, so a malicious archive writes nothing
+    for unsigned long i = 0l; i < entries.getSize(); i++ {
+        const String path = zipNormalize(entries[i].path);
+        if !path.isEmpty() && !zipIsSafePath(path) {
+            error = String("Unsafe path in the archive: ") + entries[i].path;
+            return false;
+        }
+    }
+
+    if mkDirs(destDir, 493) != 0 {
+        error = String("Could not create the destination directory");
+        return false;
+    }
+    for unsigned long i = 0l; i < entries.getSize(); i++ {
+        const String path = zipNormalize(entries[i].path);
+        if path.isEmpty() { continue; }
+        const String target = String(destDir) + String("/") + path;
+        if entries[i].isDirectory {
+            if mkDirs(target.getRaw(), 493) != 0 {
+                error = String("Could not create ") + target;
+                return false;
+            }
+            continue;
+        }
+        // The parent directory, if the archive does not list it
+        const long slash = path.rfind("/");
+        if slash > 0l {
+            const String parent = String(destDir) + String("/") + path.getSubstring(0l, slash);
+            if mkDirs(parent.getRaw(), 493) != 0 {
+                error = String("Could not create ") + parent;
+                return false;
+            }
+        }
+        if !gz::gzipWriteFile(target.getRaw(), entries[i].data) {
+            error = String("Could not write ") + target;
+            return false;
+        }
+        changeFilePermissions(target.getRaw(), cast<short>(entries[i].mode & 0o777));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+f<bool> testZipDosTime() {
+    // 2024-02-29 13:45:10 UTC
+    const long t = 1709214310l;
+    const unsigned int dos = zipToDosTime(t);
+    assert zipFromDosTime(cast<int>(dos & 0xFFFFu), cast<int>(dos >> 16u)) == t;
+    // Odd seconds are rounded down, times before 1980 are clamped
+    assert zipFromDosTime(cast<int>(zipToDosTime(t + 1l) & 0xFFFFu), cast<int>(zipToDosTime(t + 1l) >> 16u)) == t;
+    assert zipFromDosTime(cast<int>(zipToDosTime(0l) & 0xFFFFu), cast<int>(zipToDosTime(0l) >> 16u)) == 315532800l;
+    return true;
+}
+
+#[test]
+f<bool> testZipRoundTrip() {
+    String repeated;
+    for int i = 0; i < 300; i++ { repeated.append("zip zip zip, compressible text. "); }
+    Vector<byte> noise;
+    unsigned int state = 99u;
+    for int i = 0; i < 2000; i++ {
+        state = state * 1103515245u + 12345u;
+        noise.pushBack(cast<byte>((state >> 16u) & 0xFFu));
+    }
+
+    Vector<ZipEntry> entries;
+    entries.pushBack(zipDirectory(String("project")));
+    entries.pushBack(zipFile(String("project/text.txt"), gz::gzipBytesOf(repeated)));
+    entries.pushBack(zipFile(String("project/noise.bin"), noise, 493));
+    entries.pushBack(zipFile(String("project/empty"), gz::gzipBytesOf(String(""))));
+    entries[2].mtime = 1709214310l;
+
+    Vector<byte> archive;
+    String error;
+    assert zipPack(entries, archive, error);
+    // The compressible file shrinks, the noise is stored
+    assert archive.getSize() < 2000l + 2200l;
+
+    Vector<ZipEntry> read;
+    assert zipUnpack(archive, read, error);
+    assert read.getSize() == 4l;
+    assert read[0].isDirectory && read[0].path == String("project");
+    assert read[1].data == gz::gzipBytesOf(repeated);
+    assert read[2].data == noise && read[2].mode == 493 && read[2].mtime == 1709214310l;
+    assert read[3].data.getSize() == 0l && !read[3].isDirectory;
+    return true;
+}
+
+#[test]
+f<bool> testZipCorruption() {
+    Vector<ZipEntry> entries;
+    entries.pushBack(zipFile(String("a.txt"), gz::gzipBytesOf(String("some stored data"))));
+    Vector<byte> archive;
+    String error;
+    assert zipPack(entries, archive, error);
+
+    Vector<ZipEntry> read;
+    // Flipped data byte: CRC mismatch
+    Vector<byte> broken = archive;
+    broken[40] = cast<byte>(cast<int>(broken[40]) ^ 1);
+    assert !zipUnpack(broken, read, error);
+    // Truncated: the end record is gone
+    Vector<byte> cut;
+    for unsigned long i = 0l; i + 10l < archive.getSize(); i++ { cut.pushBack(archive[i]); }
+    assert !zipUnpack(cut, read, error);
+    // Not a zip archive
+    assert !zipUnpack(gz::gzipBytesOf(String("This is certainly not a zip archive at all.")), read, error);
+    // Size limit
+    assert !zipUnpack(archive, read, error, 5l);
+    assert zipUnpack(archive, read, error, 100l);
+    return true;
+}
+
+#[test]
+f<bool> testZipDirectoryRoundTrip() {
+    const String root = String(getTempDir()) + String("/zip-test-roundtrip");
+    const String src = root + String("/src");
+    assert mkDirs((src + String("/sub/deeper")).getRaw(), 493) == 0;
+    assert gz::gzipWriteFile((src + String("/a.txt")).getRaw(), gz::gzipBytesOf(String("alpha")));
+    assert gz::gzipWriteFile((src + String("/sub/deeper/b.txt")).getRaw(), gz::gzipBytesOf(String("beta beta beta beta beta beta beta")));
+
+    String error;
+    const String archive = root + String("/out.zip");
+    assert zipPackDirectory(src.getRaw(), archive.getRaw(), error);
+    const String dest = root + String("/dest");
+    assert zipExtract(archive.getRaw(), dest.getRaw(), error);
+    Vector<byte> content;
+    assert gz::gzipReadFile((dest + String("/sub/deeper/b.txt")).getRaw(), content);
+    assert content == gz::gzipBytesOf(String("beta beta beta beta beta beta beta"));
+    return true;
+}
+
+#[test]
+f<bool> testZipRejectsTraversal() {
+    const String root = String(getTempDir()) + String("/zip-test-traversal");
+    assert mkDirs(root.getRaw(), 493) == 0;
+    Vector<ZipEntry> entries;
+    entries.pushBack(zipFile(String("ok.txt"), gz::gzipBytesOf(String("fine"))));
+    entries.pushBack(zipFile(String("../escaped.txt"), gz::gzipBytesOf(String("bad"))));
+    Vector<byte> archive;
+    String error;
+    assert zipPack(entries, archive, error);
+    const String path = root + String("/evil.zip");
+    assert gz::gzipWriteFile(path.getRaw(), archive);
+
+    const String dest = root + String("/dest");
+    assert !zipExtract(path.getRaw(), dest.getRaw(), error);
+    assert !fileExists((dest + String("/ok.txt")).getRaw());
+    assert !fileExists((root + String("/escaped.txt")).getRaw());
+    return true;
+}

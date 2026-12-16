@@ -1,0 +1,195 @@
+// Std imports
+import "std/data/vector";
+import "std/io/dir";
+import "std/io/file";
+import "std/os/filesystem";
+
+// Own imports
+import "@/spice_packages/gzip/gzip" as gz;
+import "@/spice_packages/tar/tar" as tar;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// tar::gz archives of directories, built on the gzip and tar packages
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Packs a directory, with all files and subdirectories, into a tar::gz archive. The entries are stored relative to the
+ * directory, so the archive extracts into whatever directory the user chooses. Files are stored with the mode 0644, or
+ * 0755 if they are executable, and without owner and modification time, so the same input gives the same archive.
+ * Symbolic links are followed for files, and stored as empty directories for directories.
+ *
+ * @param sourceDir Directory to pack
+ * @param archivePath Archive to write, replacing an existing file
+ * @param error Receives a message on failure
+ * @return True on success
+ */
+public f<bool> targzPack(string sourceDir, string archivePath, String& error) {
+    if !dirExists(sourceDir) {
+        error = String("The source is not a directory");
+        return false;
+    }
+    Result<Vector<String>> listed = listDirRecursive(sourceDir);
+    if listed.isErr() {
+        error = String("Could not read the source directory");
+        return false;
+    }
+    const Vector<String> names = listed.unwrap();
+
+    Vector<tar::TarEntry> entries;
+    for unsigned long i = 0l; i < names.getSize(); i++ {
+        const String full = String(sourceDir) + String("/") + names[i];
+        if dirExists(full.getRaw()) {
+            entries.pushBack(tar::tarDirectory(names[i]));
+        } else {
+            Vector<byte> content;
+            if !gz::gzipReadFile(full.getRaw(), content) {
+                error = String("Could not read ") + full;
+                return false;
+            }
+            entries.pushBack(tar::tarFile(names[i], content, isFileExecutable(full.getRaw()) ? 493 : 420));
+        }
+    }
+
+    Vector<byte> tarBytes;
+    if !tar::tarPack(entries, tarBytes, error) { return false; }
+    if !gz::gzipWriteFile(archivePath, gz::gzipCompress(tarBytes)) {
+        error = String("Could not write the archive");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Strips leading "./" components. Returns an empty string for the root entry ".".
+ */
+f<String> targzNormalize(const String& path) {
+    String normalized = path;
+    while normalized.startsWith("./") { normalized = normalized.getSubstring(2l, cast<long>(normalized.getLength())); }
+    if normalized == String(".") { return String(""); }
+    return normalized;
+}
+
+/**
+ * Extracts a tar::gz archive (or an uncompressed tar archive) into a directory, which is created if needed. Existing files
+ * are overwritten.
+ *
+ * Entries with absolute paths or `..` components make the extraction fail before anything is written. Only regular files
+ * and directories are extracted; symbolic links, hard links and devices are skipped. Only the permission bits rwxrwxrwx
+ * of the entries are applied.
+ *
+ * @param archivePath The archive
+ * @param destDir Directory to extract into
+ * @param error Receives a message on failure
+ * @param maxSize Limit for the decompressed size in bytes, 0 for none. Set it for untrusted archives.
+ * @return True on success
+ */
+public f<bool> targzExtract(string archivePath, string destDir, String& error, unsigned long maxSize = 0l) {
+    Vector<byte> compressed;
+    if !gz::gzipReadFile(archivePath, compressed) {
+        error = String("Could not read the archive");
+        return false;
+    }
+    Vector<byte> tarBytes;
+    if gz::gzipIsGzip(compressed) {
+        if !gz::gzipDecompress(compressed, tarBytes, error, maxSize) { return false; }
+    } else {
+        tarBytes = compressed;
+    }
+    Vector<tar::TarEntry> entries;
+    if !tar::tarUnpack(tarBytes, entries, error) { return false; }
+
+    // Check all paths first, so a malicious archive writes nothing
+    for unsigned long i = 0l; i < entries.getSize(); i++ {
+        const String path = targzNormalize(entries[i].path);
+        if !path.isEmpty() && !tar::tarIsSafePath(path) {
+            error = String("Unsafe path in the archive: ") + entries[i].path;
+            return false;
+        }
+    }
+
+    if mkDirs(destDir, MODE_OWNER_RWX | MODE_GROUP_R | MODE_GROUP_X | MODE_OTHER_R | MODE_OTHER_X) != 0 {
+        error = String("Could not create the destination directory");
+        return false;
+    }
+    for unsigned long i = 0l; i < entries.getSize(); i++ {
+        const String path = targzNormalize(entries[i].path);
+        if path.isEmpty() { continue; }
+        const String target = String(destDir) + String("/") + path;
+        if entries[i].isDirectory {
+            if mkDirs(target.getRaw(), 493) != 0 {
+                error = String("Could not create ") + target;
+                return false;
+            }
+            continue;
+        }
+        // The parent directory, if the archive does not list it
+        const long slash = path.rfind("/");
+        if slash > 0l {
+            const String parent = String(destDir) + String("/") + path.getSubstring(0l, slash);
+            if mkDirs(parent.getRaw(), 493) != 0 {
+                error = String("Could not create ") + parent;
+                return false;
+            }
+        }
+        if !gz::gzipWriteFile(target.getRaw(), entries[i].data) {
+            error = String("Could not write ") + target;
+            return false;
+        }
+        changeFilePermissions(target.getRaw(), cast<short>(entries[i].mode & 0o777));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------------
+
+f<bool> targzTestWrite(const String& path, string text) {
+    return gz::gzipWriteFile(path.getRaw(), gz::gzipBytesOf(String(text)));
+}
+
+#[test]
+f<bool> testTargzRoundTrip() {
+    const String root = String(getTempDir()) + String("/targz-test-roundtrip");
+    const String src = root + String("/src");
+    assert mkDirs((src + String("/sub/deeper")).getRaw(), 493) == 0;
+    assert targzTestWrite(src + String("/a.txt"), "alpha");
+    assert targzTestWrite(src + String("/sub/b.txt"), "beta beta beta beta beta beta");
+    assert targzTestWrite(src + String("/sub/deeper/c.bin"), "gamma");
+
+    String error;
+    const String archive = root + String("/out.tar::gz");
+    assert targzPack(src.getRaw(), archive.getRaw(), error);
+
+    const String dest = root + String("/dest");
+    assert targzExtract(archive.getRaw(), dest.getRaw(), error);
+    Vector<byte> content;
+    assert gz::gzipReadFile((dest + String("/sub/b.txt")).getRaw(), content);
+    assert content == gz::gzipBytesOf(String("beta beta beta beta beta beta"));
+    assert gz::gzipReadFile((dest + String("/sub/deeper/c.bin")).getRaw(), content);
+    assert content == gz::gzipBytesOf(String("gamma"));
+    assert dirExists((dest + String("/sub/deeper")).getRaw());
+    return true;
+}
+
+#[test]
+f<bool> testTargzRejectsTraversal() {
+    const String root = String(getTempDir()) + String("/targz-test-traversal");
+    assert mkDirs(root.getRaw(), 493) == 0;
+
+    Vector<tar::TarEntry> entries;
+    entries.pushBack(tar::tarFile(String("ok.txt"), gz::gzipBytesOf(String("fine"))));
+    entries.pushBack(tar::tarFile(String("../escaped.txt"), gz::gzipBytesOf(String("bad"))));
+    Vector<byte> tarBytes;
+    String error;
+    assert tar::tarPack(entries, tarBytes, error);
+    const String archive = root + String("/evil.tar::gz");
+    assert gz::gzipWriteFile(archive.getRaw(), gz::gzipCompress(tarBytes));
+
+    const String dest = root + String("/dest");
+    assert !targzExtract(archive.getRaw(), dest.getRaw(), error);
+    // Nothing is written, not even the harmless entry
+    assert !fileExists((dest + String("/ok.txt")).getRaw());
+    assert !fileExists((root + String("/escaped.txt")).getRaw());
+    return true;
+}

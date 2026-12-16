@@ -1,0 +1,465 @@
+// Std imports
+import "std/data/vector";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// tar archives (POSIX ustar), written in Spice. Archives are handled as Vector<byte> in memory.
+//
+// Writing produces ustar headers; paths longer than 100 bytes are split into the name and prefix fields.
+// Reading understands ustar, the old v7 format, GNU long names (type L) and the `path` and `size` records of pax headers.
+// Entry types other than regular files and directories (symbolic and hard links, devices, FIFOs) are skipped.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const unsigned long TAR_BLOCK = 512l;
+
+/**
+ * One file or directory of an archive
+ */
+public type TarEntry struct {
+    public String path
+    public Vector<byte> data
+    public int mode = 420       // 0644
+    public long mtime = 0l      // Seconds since the Unix epoch
+    public bool isDirectory = false
+}
+
+public p TarEntry.ctor() {}
+
+public p TarEntry.dtor() {}
+
+/**
+ * Creates a regular file entry
+ */
+public f<TarEntry> tarFile(const String& path, const Vector<byte>& data, int mode = 420) {
+    TarEntry entry;
+    entry.path = path;
+    entry.data = data;
+    entry.mode = mode;
+    return entry;
+}
+
+/**
+ * Creates a directory entry
+ */
+public f<TarEntry> tarDirectory(const String& path, int mode = 493) {
+    TarEntry entry;
+    entry.path = path;
+    entry.mode = mode;
+    entry.isDirectory = true;
+    return entry;
+}
+
+/**
+ * Checks if the path is safe to extract below a destination directory: it is relative, contains no `..` component, no
+ * backslash and no NUL byte, and is not empty.
+ */
+public f<bool> tarIsSafePath(const String& path) {
+    if path.isEmpty() || path[0] == '/' { return false; }
+    unsigned long start = 0l;
+    const unsigned long len = path.getLength();
+    for unsigned long i = 0l; i <= len; i++ {
+        if i < len && (path[i] == '\\' || path[i] == cast<char>(0)) { return false; }
+        if i == len || path[i] == '/' {
+            if i - start == 2l && path[start] == '.' && path[start + 1l] == '.' { return false; }
+            start = i + 1l;
+        }
+    }
+    // Drive letters like C:
+    if len >= 2l && path[1] == ':' { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------------------------------
+
+p tarPutString(Vector<byte>& header, unsigned long offset, const String& text) {
+    for unsigned long i = 0l; i < text.getLength(); i++ { header[offset + i] = cast<byte>(text[i]); }
+}
+
+/**
+ * Writes a number as zero-padded octal into a field of the given width (the last byte stays NUL)
+ */
+p tarPutOctal(Vector<byte>& header, unsigned long offset, unsigned long width, long value) {
+    long rest = value;
+    for unsigned long i = width - 1l; i > 0l; i-- {
+        header[offset + i - 1l] = cast<byte>(48 + cast<int>(rest % 8l));
+        rest /= 8l;
+    }
+}
+
+f<Vector<byte>> tarHeader(const String& name, const String& prefix, int mode, long size, long mtime, char typeFlag) {
+    Vector<byte> header;
+    for unsigned long i = 0l; i < TAR_BLOCK; i++ { header.pushBack(cast<byte>(0)); }
+    tarPutString(header, 0l, name);
+    tarPutOctal(header, 100l, 8l, cast<long>(mode & 0o7777));
+    tarPutOctal(header, 108l, 8l, 0l);
+    tarPutOctal(header, 116l, 8l, 0l);
+    tarPutOctal(header, 124l, 12l, size);
+    tarPutOctal(header, 136l, 12l, mtime);
+    // The checksum is computed with spaces in its field
+    for unsigned long i = 148l; i < 156l; i++ { header[i] = cast<byte>(32); }
+    header[156l] = cast<byte>(typeFlag);
+    tarPutString(header, 257l, String("ustar"));
+    header[263l] = cast<byte>(48);
+    header[264l] = cast<byte>(48);
+    tarPutString(header, 345l, prefix);
+    long sum = 0l;
+    for unsigned long i = 0l; i < TAR_BLOCK; i++ { sum += cast<long>(cast<int>(header[i])); }
+    // Six octal digits, NUL and a space
+    tarPutOctal(header, 148l, 7l, sum);
+    header[155l] = cast<byte>(32);
+    return header;
+}
+
+/**
+ * Splits a path into the ustar name (up to 100 bytes) and prefix (up to 155 bytes) fields at a slash.
+ * Returns false if it does not fit.
+ */
+f<bool> tarSplitPath(const String& path, String& name, String& prefix) {
+    if path.getLength() <= 100l {
+        name = path;
+        prefix = String("");
+        return true;
+    }
+    for unsigned long i = path.getLength() - 1l; i > 0l; i-- {
+        if path[i] == '/' {
+            const unsigned long nameLen = path.getLength() - i - 1l;
+            if i <= 155l && nameLen <= 100l && nameLen > 0l {
+                prefix = path.getSubstring(0l, cast<long>(i));
+                name = path.getSubstring(cast<long>(i) + 1l, cast<long>(path.getLength()));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Writes the entries to a tar archive, followed by the end-of-archive marker.
+ *
+ * @param entries Files and directories, in the order of the archive
+ * @param out Receives the archive (cleared first)
+ * @param error Receives a message on failure
+ * @return True on success. It fails for paths that do not fit into the ustar fields and for files of 8 GiB or more.
+ */
+public f<bool> tarPack(const Vector<TarEntry>& entries, Vector<byte>& out, String& error) {
+    out.clear();
+    for unsigned long e = 0l; e < entries.getSize(); e++ {
+        const TarEntry& entry = entries[e];
+        String path = entry.path;
+        if entry.isDirectory && !path.endsWith("/") { path.append('/'); }
+        if path.isEmpty() {
+            error = String("Empty path in the tar entry");
+            return false;
+        }
+        String name;
+        String prefix;
+        if !tarSplitPath(path, name, prefix) {
+            error = String("Path too long for a ustar header: ") + path;
+            return false;
+        }
+        const unsigned long size = entry.isDirectory ? 0l : entry.data.getSize();
+        if size >= 8589934592l {
+            error = String("File too large for a ustar header: ") + path;
+            return false;
+        }
+        const Vector<byte> header = tarHeader(name, prefix, entry.mode, cast<long>(size), entry.mtime, entry.isDirectory ? '5' : '0');
+        for unsigned long i = 0l; i < TAR_BLOCK; i++ { out.pushBack(header[i]); }
+        for unsigned long i = 0l; i < size; i++ { out.pushBack(entry.data[i]); }
+        // Pad to the block size
+        const unsigned long padding = (TAR_BLOCK - size % TAR_BLOCK) % TAR_BLOCK;
+        for unsigned long i = 0l; i < padding; i++ { out.pushBack(cast<byte>(0)); }
+    }
+    for unsigned long i = 0l; i < 2l * TAR_BLOCK; i++ { out.pushBack(cast<byte>(0)); }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------------------------------
+
+f<bool> tarIsZeroBlock(const Vector<byte>& data, unsigned long at) {
+    for unsigned long i = 0l; i < TAR_BLOCK; i++ {
+        if data[at + i] != cast<byte>(0) { return false; }
+    }
+    return true;
+}
+
+/**
+ * Parses a numeric field: octal digits, or base 256 if the high bit of the first byte is set (GNU). Returns -1 if invalid.
+ */
+f<long> tarParseNumber(const Vector<byte>& data, unsigned long offset, unsigned long width) {
+    const int first = cast<int>(data[offset]);
+    if (first & 0x80) != 0 {
+        long value = cast<long>(first & 0x7F);
+        for unsigned long i = 1l; i < width; i++ {
+            if value > 0x007FFFFFFFFFFFFFl { return -1l; }
+            value = (value << 8l) | cast<long>(cast<int>(data[offset + i]));
+        }
+        return value;
+    }
+    long value = 0l;
+    bool seenDigit = false;
+    for unsigned long i = 0l; i < width; i++ {
+        const int c = cast<int>(data[offset + i]);
+        if c == 0 || c == 32 {
+            if seenDigit { break; }
+            continue;
+        }
+        if c < 48 || c > 55 { return -1l; }
+        seenDigit = true;
+        value = value * 8l + cast<long>(c - 48);
+        if value > 0x1FFFFFFFFFFFFFFl { return -1l; }
+    }
+    return value;
+}
+
+/**
+ * Reads a NUL-terminated string field
+ */
+f<String> tarParseString(const Vector<byte>& data, unsigned long offset, unsigned long width) {
+    String text;
+    for unsigned long i = 0l; i < width; i++ {
+        const byte b = data[offset + i];
+        if b == cast<byte>(0) { break; }
+        text.append(cast<char>(b));
+    }
+    return text;
+}
+
+/**
+ * Extracts the `path` and `size` values of the records "<length> <key>=<value>\n" of a pax header
+ */
+p tarParsePax(const Vector<byte>& data, unsigned long from, unsigned long to, String& path, long& size) {
+    unsigned long pos = from;
+    while pos < to {
+        unsigned long length = 0l;
+        while pos < to && data[pos] >= cast<byte>(48) && data[pos] <= cast<byte>(57) {
+            length = length * 10l + cast<unsigned long>(cast<int>(data[pos]) - 48);
+            pos++;
+        }
+        if length == 0l || pos >= to || data[pos] != cast<byte>(32) { return; }
+        // The record ends at `recordStart + length`, which includes the length digits
+        unsigned long recordEnd = pos;
+        // Recompute the start of the record: digits + the space are part of the length
+        unsigned long digits = 0l;
+        unsigned long tmp = length;
+        while tmp > 0l { digits++; tmp /= 10l; }
+        recordEnd = pos - digits + length;
+        if recordEnd > to || recordEnd < pos + 2l { return; }
+        String key;
+        String value;
+        bool inValue = false;
+        for unsigned long i = pos + 1l; i < recordEnd - 1l; i++ {
+            const char c = cast<char>(data[i]);
+            if !inValue && c == '=' {
+                inValue = true;
+            } else if inValue {
+                value.append(c);
+            } else {
+                key.append(c);
+            }
+        }
+        if key == String("path") { path = value; }
+        if key == String("size") {
+            long parsed = 0l;
+            for unsigned long i = 0l; i < value.getLength(); i++ {
+                if value[i] < '0' || value[i] > '9' || parsed > 0x1FFFFFFFFFFFFFFl { return; }
+                parsed = parsed * 10l + cast<long>(cast<int>(value[i]) - 48);
+            }
+            size = parsed;
+        }
+        pos = recordEnd;
+    }
+}
+
+/**
+ * Reads the entries of a tar archive. Regular files and directories are returned; other entry types are skipped. Paths
+ * are not checked: use tarIsSafePath before writing entries to disk.
+ *
+ * @param data The archive
+ * @param entries Receives the entries (cleared first)
+ * @param error Receives a message on failure
+ * @return True on success
+ */
+public f<bool> tarUnpack(const Vector<byte>& data, Vector<TarEntry>& entries, String& error) {
+    entries.clear();
+    const unsigned long n = data.getSize();
+    unsigned long pos = 0l;
+    String longName;
+    String paxPath;
+    long paxSize = -1l;
+    bool hasLongName = false;
+    bool hasPaxPath = false;
+    while pos + TAR_BLOCK <= n {
+        if tarIsZeroBlock(data, pos) { return true; }
+
+        // Verify the checksum, with the checksum field counted as spaces
+        const long stored = tarParseNumber(data, pos + 148l, 8l);
+        long sum = 0l;
+        for unsigned long i = 0l; i < TAR_BLOCK; i++ {
+            sum += (i >= 148l && i < 156l) ? 32l : cast<long>(cast<int>(data[pos + i]));
+        }
+        if stored != sum {
+            error = String("Invalid tar header (checksum mismatch)");
+            return false;
+        }
+
+        const char typeFlag = cast<char>(data[pos + 156l]);
+        long size = tarParseNumber(data, pos + 124l, 12l);
+        if size < 0l {
+            error = String("Invalid size in a tar header");
+            return false;
+        }
+        if paxSize >= 0l { size = paxSize; }
+        const long mode = tarParseNumber(data, pos + 100l, 8l);
+        const long mtime = tarParseNumber(data, pos + 136l, 12l);
+
+        String name = tarParseString(data, pos + 0l, 100l);
+        const bool isUstar = tarParseString(data, pos + 257l, 5l) == String("ustar");
+        if isUstar {
+            const String prefix = tarParseString(data, pos + 345l, 155l);
+            if !prefix.isEmpty() { name = prefix + String("/") + name; }
+        }
+
+        const unsigned long bodyStart = pos + TAR_BLOCK;
+        const unsigned long bodySize = cast<unsigned long>(size);
+        const unsigned long padded = (bodySize + TAR_BLOCK - 1l) / TAR_BLOCK * TAR_BLOCK;
+        // Entries without a body (directories, links, ...) have no data blocks, whatever their size field says
+        const bool carriesData = typeFlag == '0' || typeFlag == cast<char>(0) || typeFlag == '7' || typeFlag == 'L' || typeFlag == 'K' || typeFlag == 'x' || typeFlag == 'g';
+        const unsigned long consumed = carriesData ? padded : 0l;
+        if bodyStart + (carriesData ? bodySize : 0l) > n {
+            error = String("The tar archive is truncated");
+            return false;
+        }
+
+        if typeFlag == 'L' {
+            longName = tarParseString(data, bodyStart, bodySize);
+            hasLongName = true;
+        } else if typeFlag == 'x' {
+            tarParsePax(data, bodyStart, bodyStart + bodySize, paxPath, paxSize);
+            hasPaxPath = !paxPath.isEmpty();
+        } else if typeFlag == 'g' || typeFlag == 'K' {
+            // Global pax headers and long link names are of no interest
+        } else {
+            if hasPaxPath { name = paxPath; } else if hasLongName { name = longName; }
+            const bool isDir = typeFlag == '5' || (typeFlag == '0' && name.endsWith("/"));
+            const bool isFile = typeFlag == '0' || typeFlag == cast<char>(0) || typeFlag == '7';
+            if isDir || isFile {
+                while name.endsWith("/") && name.getLength() > 1l { name = name.getSubstring(0l, cast<long>(name.getLength()) - 1l); }
+                TarEntry entry;
+                entry.path = name;
+                entry.mode = mode < 0l ? 420 : cast<int>(mode);
+                entry.mtime = mtime < 0l ? 0l : mtime;
+                entry.isDirectory = isDir;
+                if isFile {
+                    for unsigned long i = 0l; i < bodySize; i++ { entry.data.pushBack(data[bodyStart + i]); }
+                }
+                entries.pushBack(entry);
+            }
+            hasLongName = false;
+            hasPaxPath = false;
+            paxPath = String("");
+            paxSize = -1l;
+        }
+        pos = bodyStart + consumed;
+    }
+    // No end-of-archive marker is tolerated, as long as the entries are complete
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------------
+
+f<Vector<byte>> tarTestBytes(string text) {
+    Vector<byte> bytes;
+    const String s = String(text);
+    for unsigned long i = 0l; i < s.getLength(); i++ { bytes.pushBack(cast<byte>(s[i])); }
+    return bytes;
+}
+
+#[test]
+f<bool> testTarSafePath() {
+    assert tarIsSafePath(String("a/b/c.txt"));
+    assert tarIsSafePath(String("dir/"));
+    assert tarIsSafePath(String("a/..b/c"));
+    assert !tarIsSafePath(String(""));
+    assert !tarIsSafePath(String("/etc/passwd"));
+    assert !tarIsSafePath(String("../x"));
+    assert !tarIsSafePath(String("a/../../x"));
+    assert !tarIsSafePath(String("a/.."));
+    assert !tarIsSafePath(String("a\\b"));
+    assert !tarIsSafePath(String("C:/x"));
+    return true;
+}
+
+#[test]
+f<bool> testTarRoundTrip() {
+    Vector<TarEntry> entries;
+    entries.pushBack(tarDirectory(String("project")));
+    entries.pushBack(tarFile(String("project/hello.txt"), tarTestBytes("Hello, tar!\n")));
+    entries.pushBack(tarFile(String("project/empty"), tarTestBytes(""), 493));
+    // Exactly one block and one byte more than a block
+    Vector<byte> block;
+    for int i = 0; i < 512; i++ { block.pushBack(cast<byte>(i % 251)); }
+    entries.pushBack(tarFile(String("project/block.bin"), block));
+    block.pushBack(cast<byte>(7));
+    entries.pushBack(tarFile(String("project/block-plus.bin"), block));
+
+    Vector<byte> archive;
+    String error;
+    assert tarPack(entries, archive, error);
+    assert archive.getSize() % 512l == 0l;
+
+    Vector<TarEntry> read;
+    assert tarUnpack(archive, read, error);
+    assert read.getSize() == 5l;
+    assert read[0].isDirectory && read[0].path == String("project");
+    assert read[1].path == String("project/hello.txt") && read[1].data == tarTestBytes("Hello, tar!\n");
+    assert read[2].data.getSize() == 0l && read[2].mode == 493;
+    assert read[3].data.getSize() == 512l;
+    assert read[4].data.getSize() == 513l && read[4].data[512] == cast<byte>(7);
+    return true;
+}
+
+#[test]
+f<bool> testTarLongPaths() {
+    String dirs;
+    for int i = 0; i < 8; i++ { dirs.append("directory-number-"); dirs.append(cast<char>(48 + i)); dirs.append("/"); }
+    Vector<TarEntry> entries;
+    entries.pushBack(tarFile(dirs + String("file.txt"), tarTestBytes("x")));
+    Vector<byte> archive;
+    String error;
+    assert tarPack(entries, archive, error);
+    Vector<TarEntry> read;
+    assert tarUnpack(archive, read, error);
+    assert read.getSize() == 1l && read[0].path == dirs + String("file.txt");
+
+    // A single component of more than 100 bytes does not fit
+    String longName;
+    for int i = 0; i < 120; i++ { longName.append('n'); }
+    Vector<TarEntry> bad;
+    bad.pushBack(tarFile(longName, tarTestBytes("x")));
+    assert !tarPack(bad, archive, error);
+    return true;
+}
+
+#[test]
+f<bool> testTarCorruption() {
+    Vector<TarEntry> entries;
+    entries.pushBack(tarFile(String("a.txt"), tarTestBytes("data")));
+    Vector<byte> archive;
+    String error;
+    assert tarPack(entries, archive, error);
+
+    Vector<byte> broken = archive;
+    broken[0] = cast<byte>(66);
+    Vector<TarEntry> read;
+    assert !tarUnpack(broken, read, error);
+
+    Vector<byte> cut;
+    for int i = 0; i < 514; i++ { cut.pushBack(archive[i]); }
+    assert !tarUnpack(cut, read, error);
+    return true;
+}

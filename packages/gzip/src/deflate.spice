@@ -1,0 +1,164 @@
+// Std imports
+import "std/data/vector";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DEFLATE compression (RFC 1951): LZ77 with hash chains, encoded with the fixed Huffman code of one final block
+// ---------------------------------------------------------------------------------------------------------------------
+
+const int DEFLATE_WINDOW = 32768;
+const int DEFLATE_MIN_MATCH = 3;
+const int DEFLATE_MAX_CHAIN = 48;
+const int DEFLATE_HASH_SIZE = 32768;
+
+f<int> tblDeflateLengthBase(int i) {
+    const int[29] table = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    return table[i];
+}
+
+f<int> tblDeflateLengthExtra(int i) {
+    const int[29] table = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    return table[i];
+}
+
+f<int> tblDeflateDistBase(int i) {
+    const int[30] table = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    return table[i];
+}
+
+f<int> tblDeflateDistExtra(int i) {
+    const int[30] table = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    return table[i];
+}
+
+/**
+ * Writes bits, least significant bit first
+ */
+type BitWriter struct {
+    Vector<byte> out
+    int bitBuf
+    int bitCount
+}
+
+p BitWriter.putBits(int value, int count) {
+    this.bitBuf |= value << this.bitCount;
+    this.bitCount += count;
+    while this.bitCount >= 8 {
+        this.out.pushBack(cast<byte>(this.bitBuf & 0xFF));
+        this.bitBuf >>= 8;
+        this.bitCount -= 8;
+    }
+}
+
+/**
+ * Writes a Huffman code, which is packed starting with its most significant bit
+ */
+p BitWriter.putCode(int code, int length) {
+    int reversed = 0;
+    for int i = 0; i < length; i++ {
+        reversed = (reversed << 1) | ((code >> i) & 1);
+    }
+    this.putBits(reversed, length);
+}
+
+p BitWriter.flush() {
+    if this.bitCount > 0 {
+        this.out.pushBack(cast<byte>(this.bitBuf & 0xFF));
+        this.bitBuf = 0;
+        this.bitCount = 0;
+    }
+}
+
+/**
+ * Writes a literal/length symbol with the fixed code
+ */
+p BitWriter.putSymbol(int sym) {
+    if sym < 144 {
+        this.putCode(0x30 + sym, 8);
+    } else if sym < 256 {
+        this.putCode(0x190 + (sym - 144), 9);
+    } else if sym < 280 {
+        this.putCode(sym - 256, 7);
+    } else {
+        this.putCode(0xC0 + (sym - 280), 8);
+    }
+}
+
+p BitWriter.putMatch(int length, int distance) {
+    int lsym = 28;
+    while tblDeflateLengthBase(lsym) > length { lsym--; }
+    this.putSymbol(257 + lsym);
+    this.putBits(length - tblDeflateLengthBase(lsym), tblDeflateLengthExtra(lsym));
+    int dsym = 29;
+    while tblDeflateDistBase(dsym) > distance { dsym--; }
+    this.putCode(dsym, 5);
+    this.putBits(distance - tblDeflateDistBase(dsym), tblDeflateDistExtra(dsym));
+}
+
+f<int> deflateHash(const Vector<byte>& data, unsigned long i) {
+    const int h = (cast<int>(data[i]) << 10) ^ (cast<int>(data[i + 1l]) << 5) ^ cast<int>(data[i + 2l]);
+    return h & (DEFLATE_HASH_SIZE - 1);
+}
+
+/**
+ * Compresses the data to a raw DEFLATE stream
+ */
+public f<Vector<byte>> deflateRaw(const Vector<byte>& data) {
+    BitWriter w;
+    w.bitBuf = 0;
+    w.bitCount = 0;
+    // Final block, fixed Huffman code
+    w.putBits(1, 1);
+    w.putBits(1, 2);
+
+    const unsigned long n = data.getSize();
+    Vector<int> head;
+    for int i = 0; i < DEFLATE_HASH_SIZE; i++ { head.pushBack(-1); }
+    Vector<int> prev;
+    for unsigned long i = 0l; i < n; i++ { prev.pushBack(-1); }
+
+    unsigned long pos = 0l;
+    while pos < n {
+        int bestLen = 0;
+        int bestDist = 0;
+        if pos + 3l <= n {
+            const int h = deflateHash(data, pos);
+            int cand = head[h];
+            int chain = 0;
+            const unsigned long maxLen = n - pos < 258l ? n - pos : 258l;
+            while cand >= 0 && chain < DEFLATE_MAX_CHAIN {
+                const unsigned long dist = pos - cast<unsigned long>(cand);
+                if dist > cast<unsigned long>(DEFLATE_WINDOW) { break; }
+                unsigned long len = 0l;
+                while len < maxLen && data[cast<unsigned long>(cand) + len] == data[pos + len] { len++; }
+                if cast<int>(len) > bestLen {
+                    bestLen = cast<int>(len);
+                    bestDist = cast<int>(dist);
+                    if len == maxLen { break; }
+                }
+                cand = prev[cast<unsigned long>(cand)];
+                chain++;
+            }
+        }
+
+        unsigned long advance = 1l;
+        if bestLen >= DEFLATE_MIN_MATCH {
+            w.putMatch(bestLen, bestDist);
+            advance = cast<unsigned long>(bestLen);
+        } else {
+            w.putSymbol(cast<int>(data[pos]));
+        }
+        // Insert all covered positions into the hash chains
+        for unsigned long k = 0l; k < advance; k++ {
+            const unsigned long at = pos + k;
+            if at + 3l <= n {
+                const int h = deflateHash(data, at);
+                prev[at] = head[h];
+                head[h] = cast<int>(at);
+            }
+        }
+        pos += advance;
+    }
+    w.putSymbol(256);
+    w.flush();
+    return w.out;
+}

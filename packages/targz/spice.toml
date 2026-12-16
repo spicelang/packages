@@ -1,6 +1,6 @@
 [package]
 name = "targz"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pack directories into tar.gz archives and extract them, in pure Spice, without zlib"
 license = "MIT"
 authors = ["Marc Auberer <marc.auberer@chillibits.com>"]

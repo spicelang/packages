@@ -9,11 +9,11 @@ import "@/spice_packages/gzip/gzip" as gz;
 import "@/spice_packages/tar/tar" as tar;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// tar::gz archives of directories, built on the gzip and tar packages
+// tar.gz archives of directories, built on the gzip and tar packages
 // ---------------------------------------------------------------------------------------------------------------------
 
 /**
- * Packs a directory, with all files and subdirectories, into a tar::gz archive. The entries are stored relative to the
+ * Packs a directory, with all files and subdirectories, into a tar.gz archive. The entries are stored relative to the
  * directory, so the archive extracts into whatever directory the user chooses. Files are stored with the mode 0644, or
  * 0755 if they are executable, and without owner and modification time, so the same input gives the same archive.
  * Symbolic links are followed for files, and stored as empty directories for directories.
@@ -70,7 +70,7 @@ f<String> targzNormalize(const String& path) {
 }
 
 /**
- * Extracts a tar::gz archive (or an uncompressed tar archive) into a directory, which is created if needed. Existing files
+ * Extracts a tar.gz archive (or an uncompressed tar archive) into a directory, which is created if needed. Existing files
  * are overwritten.
  *
  * Entries with absolute paths or `..` components make the extraction fail before anything is written. Only regular files
@@ -158,7 +158,7 @@ f<bool> testTargzRoundTrip() {
     assert targzTestWrite(src + String("/sub/deeper/c.bin"), "gamma");
 
     String error;
-    const String archive = root + String("/out.tar::gz");
+    const String archive = root + String("/out.tar.gz");
     assert targzPack(src.getRaw(), archive.getRaw(), error);
 
     const String dest = root + String("/dest");
@@ -183,7 +183,7 @@ f<bool> testTargzRejectsTraversal() {
     Vector<byte> tarBytes;
     String error;
     assert tar::tarPack(entries, tarBytes, error);
-    const String archive = root + String("/evil.tar::gz");
+    const String archive = root + String("/evil.tar.gz");
     assert gz::gzipWriteFile(archive.getRaw(), gz::gzipCompress(tarBytes));
 
     const String dest = root + String("/dest");

@@ -115,10 +115,54 @@ where LLVM requires that (context, module, builder, target machine, messages, ..
 | `Metadata`, `DIBuilder`                          | Metadata and debug info                                                                     |
 | `Triple`, `Target`, `TargetMachine`, `DataLayout` | Target selection, code generation (`emitToFile`, `emitToString`) and type layout            |
 | `PassBuilderOptions`, `PassBuilder`              | New pass manager pipelines (`buildPerModuleDefaultPipeline`, `run`)                         |
+| `ThinLTOBitcode`, `ThinLTOCodeGenerator`         | ThinLTO: bitcode with module summary, import across modules, one object per module (see below) |
 | `verifyFunction`, `verifyModule`                 | IR verifier                                                                                 |
 | `initializeNative*`, `initializeAll*`            | Target initialization                                                                       |
 | `getVersion`, `getVersionString`                 | Version of the linked LLVM                                                                  |
 | `Message`, `LLVMError`                           | Owned LLVM messages and errors                                                              |
+
+## ThinLTO
+
+ThinLTO optimizes across modules without merging them: every module is optimized after functions of the other modules, that it
+calls, were imported into it, and every module becomes one object, with the modules processed in parallel. The LLVM C API has no
+ThinLTO, and the textual pipelines of `PassBuilder` cannot import functions, because the import needs the combined summary index of
+all modules. So the package wraps the ThinLTO code generator of LLVM (`llvm::ThinLTOCodeGenerator`, part of `libLLVMLTO`) in a small
+C++ file (`src/thinlto-wrapper.cpp`), which the package compiles together with its own sources. Only its C API is bound.
+
+```spice
+// 1. Per module (modules of different contexts can run on different threads): the pre-link pipeline, then the bitcode
+//    with the module summary
+llvm::PassBuilder passes = llvm::PassBuilder(options);
+passes.addPass("thinlto-pre-link<O2>");
+passes.buildCustomPipeline();
+passes.run(module, targetMachine);
+llvm::ThinLTOBitcode bitcode;
+String error;
+assert !module.writeThinLTOBitcode(bitcode, error);
+
+// 2. All modules into one generator, always in the same order. Preserve the symbols that code outside of the modules needs
+llvm::ThinLTOCodeGenerator generator = llvm::ThinLTOCodeGenerator("generic", "", llvm::LLVMRelocMode::PIC,
+    llvm::LLVMCodeGenOptLevel::Default, 2u);
+assert !generator.addModule("main.spice", bitcode, error);
+generator.preserveSymbol(String("main"));
+
+// 3. Import, optimize and generate the objects. They come in the order of the added modules
+assert !generator.run(error);
+for unsigned long i = 0ul; i < generator.getObjectCount(); i++ {
+    const string data = generator.getObjectStart(i); // Not null-terminated
+    const unsigned long size = generator.getObjectSize(i);
+    // ... write the object to a file and link it
+}
+```
+
+Notes:
+
+- `ThinLTOCodeGenerator` has no code model setting, so a module with a non-default code model is compiled with the default one.
+- The generator runs on its own thread pool, sized by LLVM from the hardware concurrency.
+- Errors that LLVM treats as fatal in the run (e.g. a module that is invalid after the checks of `addModule`) end the process with a
+  message of LLVM. `addModule` checks that the data is bitcode with a module summary, so that the common mistakes are reported
+  as errors instead.
+- `setSaveTempsDir` saves the bitcode of every step, `setCacheDir` caches the objects, both for the run that follows.
 
 The LLVM C enums are available as `LLVMOpcode`, `LLVMTypeKind`, `LLVMLinkage`, `LLVMCallConv`, `LLVMIntPredicate`,
 `LLVMCodeGenOptLevel`, `LLVMRelocMode`, `LLVMCodeModel`, `LLVMCodeGenFileType`, `OptimizationLevel` and friends.

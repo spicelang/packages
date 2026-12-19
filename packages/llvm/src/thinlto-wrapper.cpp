@@ -51,6 +51,8 @@ struct ThinLTO {
   // The generator reads the modules from memory, that it does not own, so the bitcode of every module has to stay alive until
   // run() is done. A deque does not move its elements
   std::deque<std::string> bitcode;
+  // The generator keeps the identifiers of the modules as string views, so they live as long as the generator as well
+  std::deque<std::string> identifiers;
   bool ran = false;
 };
 
@@ -178,7 +180,8 @@ LLVMBool SpiceThinLTOAddModule(SpiceThinLTORef ref, const char *identifier, LLVM
     return fail(errorMessage, "The bitcode of module '" + id + "' has no valid module summary: " + llvm::toString(summary.takeError()));
 
   thinLto->bitcode.emplace_back(buffer.getBufferStart(), buffer.getBufferSize());
-  thinLto->generator.addModule(id, thinLto->bitcode.back());
+  thinLto->identifiers.emplace_back(id);
+  thinLto->generator.addModule(thinLto->identifiers.back(), thinLto->bitcode.back());
   return 0;
 }
 

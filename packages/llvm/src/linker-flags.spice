@@ -243,5 +243,7 @@
     core.linker.flag = "-lstdc++",
     core.linker.flag = "-pthread",
     // Wrapper around target macro definitions
-    core.linker.additionalSource = "target-wrapper.c"
+    core.linker.additionalSource = "target-wrapper.c",
+    // C API wrapper around the ThinLTO code generator, which has no C API in the static libraries
+    core.linker.additionalSource = "thinlto-wrapper.cpp"
 ]

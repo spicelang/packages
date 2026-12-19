@@ -659,6 +659,21 @@ ext f<unsigned long> LLVMGetBufferSize(LLVMMemoryBufferRef /*MemBuf*/);
 ext p LLVMDisposeMemoryBuffer(LLVMMemoryBufferRef /*MemBuf*/);
 ext f<LLVMBool> LLVMLinkModules2(LLVMModuleRef /*Dest*/, LLVMModuleRef /*Src*/);
 
+// ===== ThinLTO (thinlto-wrapper.cpp) =====
+type SpiceThinLTORef alias VoidPtr;
+ext f<LLVMMemoryBufferRef> SpiceThinLTOWriteBitcode(LLVMModuleRef /*Module*/, string* /*ErrorMessage*/);
+ext f<SpiceThinLTORef> SpiceThinLTOCreate(string /*Cpu*/, string /*Features*/, LLVMRelocMode /*RelocMode*/, LLVMCodeGenOptLevel /*CodeGenLevel*/, unsigned int /*OptLevel*/);
+ext p SpiceThinLTODispose(SpiceThinLTORef /*ThinLTO*/);
+ext p SpiceThinLTOSetSaveTempsDir(SpiceThinLTORef /*ThinLTO*/, string /*Path*/);
+ext p SpiceThinLTOSetCacheDir(SpiceThinLTORef /*ThinLTO*/, string /*Path*/);
+ext f<LLVMBool> SpiceThinLTOAddModule(SpiceThinLTORef /*ThinLTO*/, string /*Identifier*/, LLVMMemoryBufferRef /*Bitcode*/, string* /*ErrorMessage*/);
+ext p SpiceThinLTOPreserveSymbol(SpiceThinLTORef /*ThinLTO*/, string /*Name*/, unsigned long /*Length*/);
+ext p SpiceThinLTOCrossReferenceSymbol(SpiceThinLTORef /*ThinLTO*/, string /*Name*/, unsigned long /*Length*/);
+ext f<LLVMBool> SpiceThinLTORun(SpiceThinLTORef /*ThinLTO*/, string* /*ErrorMessage*/);
+ext f<unsigned long> SpiceThinLTOGetObjectCount(SpiceThinLTORef /*ThinLTO*/);
+ext f<string> SpiceThinLTOGetObjectStart(SpiceThinLTORef /*ThinLTO*/, unsigned long /*Index*/);
+ext f<unsigned long> SpiceThinLTOGetObjectSize(SpiceThinLTORef /*ThinLTO*/, unsigned long /*Index*/);
+
 // ===== Debug info (llvm-c/DebugInfo.h) =====
 ext f<LLVMDIBuilderRef> LLVMCreateDIBuilder(LLVMModuleRef /*M*/);
 ext p LLVMDisposeDIBuilder(LLVMDIBuilderRef /*Builder*/);
@@ -1836,6 +1851,208 @@ public p PassBuilder.buildPerModuleDefaultPipeline(OptimizationLevel optLevel) {
 public f<LLVMError> PassBuilder.run(const Module& module, const TargetMachine& targetMachine) {
     LLVMErrorRef error = LLVMRunPasses(module.self, this.pipelineDescription.getRaw(), targetMachine.self, this.internalOptions);
     return LLVMError(error);
+}
+
+// ===== ThinLTO =====
+
+/**
+ * The bitcode of a module with its module summary, which is what ThinLTO builds its index of. It is the output of
+ * Module.writeThinLTOBitcode and the input of ThinLTOCodeGenerator.addModule
+ */
+public type ThinLTOBitcode struct {
+    LLVMMemoryBufferRef self = nil<LLVMMemoryBufferRef>
+}
+
+public p ThinLTOBitcode.ctor() {
+    this.self = nil<LLVMMemoryBufferRef>;
+}
+
+public p ThinLTOBitcode.dtor() {
+    this.dispose();
+}
+
+/**
+ * Release the bitcode before the end of its lifetime. Disposing it twice has no effect
+ */
+public p ThinLTOBitcode.dispose() {
+    if this.self != nil<LLVMMemoryBufferRef> {
+        LLVMDisposeMemoryBuffer(this.self);
+        this.self = nil<LLVMMemoryBufferRef>;
+    }
+}
+
+/**
+ * @return Size of the bitcode in bytes, 0 if there is none
+ */
+public const f<unsigned long> ThinLTOBitcode.getSize() {
+    return this.self == nil<LLVMMemoryBufferRef> ? 0ul : LLVMGetBufferSize(this.self);
+}
+
+/**
+ * Serialize the module to bitcode with the module summary. Run the pre-link pipeline of ThinLTO on the module before
+ * (`thinlto-pre-link<O2>`), the module is only read here. Modules of different contexts can be written on different threads at
+ * the same time.
+ *
+ * @param bitcode Receives the bitcode. A previous content is released
+ * @param errorMessage Receives the message, if the writing failed
+ * @return True if the writing failed
+ */
+public f<bool> Module.writeThinLTOBitcode(ThinLTOBitcode& bitcode, String& errorMessage) {
+    bitcode.dispose();
+    string outMessage = nil<string>;
+    bitcode.self = SpiceThinLTOWriteBitcode(this.self, &outMessage);
+    if outMessage != nil<string> {
+        errorMessage = String(outMessage);
+        LLVMDisposeMessage(outMessage);
+    }
+    return bitcode.self == nil<LLVMMemoryBufferRef>;
+}
+
+/**
+ * The ThinLTO code generator of LLVM (`llvm::ThinLTOCodeGenerator`). It does all steps of ThinLTO in process on the modules, that were
+ * added as bitcode with summary: it builds the combined index, imports functions into the modules that call them, optimizes the
+ * modules with the post-link pipeline and emits one object per module, with the modules processed on a thread pool. This needs
+ * the LLVM C++ API, so the bindings reach it through the C++ wrapper of this package (`src/thinlto-wrapper.cpp`).
+ *
+ * The flow:
+ *  1. Per module: run the `thinlto-pre-link<Ox>` pipeline with a PassBuilder, then Module.writeThinLTOBitcode
+ *  2. Create the generator, add all bitcodes (always in the same order) and preserve the symbols that other code references
+ *  3. Run it and take the objects, which are in the order of the added modules
+ *
+ * Errors, that LLVM treats as fatal (e.g. a module that is invalid after the checks of addModule), end the process with a message
+ * of LLVM, the legacy code generator cannot report them. All modules have to have the same target triple.
+ */
+public type ThinLTOCodeGenerator struct {
+    SpiceThinLTORef self = nil<SpiceThinLTORef>
+}
+
+public p ThinLTOCodeGenerator.ctor() {
+    this.self = nil<SpiceThinLTORef>;
+}
+
+/**
+ * @param cpu Target CPU of the code generation, e.g. `generic`
+ * @param features Target features, e.g. `+sse4.2`, or an empty string
+ * @param relocMode Relocation model of the objects
+ * @param codeGenLevel Level of the code generation optimizations
+ * @param optLevel Level of the pipeline, that optimizes the modules after the import: 0 to 3
+ */
+public p ThinLTOCodeGenerator.ctor(string cpu, string features, LLVMRelocMode relocMode, LLVMCodeGenOptLevel codeGenLevel, unsigned int optLevel) {
+    this.self = SpiceThinLTOCreate(cpu, features, relocMode, codeGenLevel, optLevel);
+}
+
+public p ThinLTOCodeGenerator.dtor() {
+    this.dispose();
+}
+
+/**
+ * Release the generator and the objects before the end of its lifetime. Disposing it twice has no effect
+ */
+public p ThinLTOCodeGenerator.dispose() {
+    if this.self != nil<SpiceThinLTORef> {
+        SpiceThinLTODispose(this.self);
+        this.self = nil<SpiceThinLTORef>;
+    }
+}
+
+/**
+ * Save the intermediate bitcode of every module (`<id>.thinlto.bc` with the index, `.promoted.bc`, `.imported.bc`, `.opt.bc`) to a
+ * directory, for debugging. Call it before the run
+ *
+ * @param path Existing directory
+ */
+public p ThinLTOCodeGenerator.setSaveTempsDir(string path) {
+    SpiceThinLTOSetSaveTempsDir(this.self, path);
+}
+
+/**
+ * Cache the objects in a directory, by the hash of the module and the modules it imports from, so a module that did not change
+ * is not compiled again. Call it before the run
+ *
+ * @param path Cache directory
+ */
+public p ThinLTOCodeGenerator.setCacheDir(string path) {
+    SpiceThinLTOSetCacheDir(this.self, path);
+}
+
+/**
+ * Add a module. The bitcode is copied. Call it before the run
+ *
+ * @param identifier Name of the module, which has to be unique among the added modules
+ * @param bitcode Bitcode of the module with its summary
+ * @param errorMessage Receives the message, if the module was rejected
+ * @return True if the module was rejected, e.g. because it has no summary
+ */
+public f<bool> ThinLTOCodeGenerator.addModule(string identifier, const ThinLTOBitcode& bitcode, String& errorMessage) {
+    if bitcode.self == nil<LLVMMemoryBufferRef> {
+        errorMessage = String("The bitcode of module '") + identifier + "' is empty";
+        return true;
+    }
+    string outMessage = nil<string>;
+    const bool failed = SpiceThinLTOAddModule(this.self, identifier, bitcode.self, &outMessage) != 0;
+    if outMessage != nil<string> {
+        errorMessage = String(outMessage);
+        LLVMDisposeMessage(outMessage);
+    }
+    return failed;
+}
+
+/**
+ * Keep a symbol: it is neither internalized nor removed as dead code. Use it for the symbols, that the code outside of the added
+ * modules calls by name (and the entry point, e.g. `main`), which ThinLTO cannot see. Call it before the run
+ *
+ * @param name Name of the symbol, as it is in the object
+ */
+public p ThinLTOCodeGenerator.preserveSymbol(const String& name) {
+    SpiceThinLTOPreserveSymbol(this.self, name.getRaw(), name.getLength());
+}
+
+/**
+ * Mark a symbol as referenced by a module, that is not added. It may be promoted and renamed, but it stays. Call it before the run
+ *
+ * @param name Name of the symbol
+ */
+public p ThinLTOCodeGenerator.crossReferenceSymbol(const String& name) {
+    SpiceThinLTOCrossReferenceSymbol(this.self, name.getRaw(), name.getLength());
+}
+
+/**
+ * Run all steps of ThinLTO on the added modules and generate their objects
+ *
+ * @param errorMessage Receives the message, if the run failed
+ * @return True if the run failed
+ */
+public f<bool> ThinLTOCodeGenerator.run(String& errorMessage) {
+    string outMessage = nil<string>;
+    const bool failed = SpiceThinLTORun(this.self, &outMessage) != 0;
+    if outMessage != nil<string> {
+        errorMessage = String(outMessage);
+        LLVMDisposeMessage(outMessage);
+    }
+    return failed;
+}
+
+/**
+ * @return Number of objects after the run: one per added module
+ */
+public f<unsigned long> ThinLTOCodeGenerator.getObjectCount() {
+    return SpiceThinLTOGetObjectCount(this.self);
+}
+
+/**
+ * @param index Index of the object, in the order of the added modules
+ * @return First byte of the object. The data is not null-terminated and lives as long as the generator
+ */
+public f<string> ThinLTOCodeGenerator.getObjectStart(unsigned long index) {
+    return SpiceThinLTOGetObjectStart(this.self, index);
+}
+
+/**
+ * @param index Index of the object, in the order of the added modules
+ * @return Size of the object in bytes
+ */
+public f<unsigned long> ThinLTOCodeGenerator.getObjectSize(unsigned long index) {
+    return SpiceThinLTOGetObjectSize(this.self, index);
 }
 
 // ===== Static functions =====
@@ -3226,5 +3443,119 @@ f<bool> testBuildOptimizeAndEmitModule() {
     module.dispose();
     targetMachine.dispose();
     context.dispose();
+    return true;
+}
+
+/**
+ * Build a module with one function, in a context of its own. The caller module gets `main`, which calls `helper(2)`, the other
+ * module gets `helper(x) = x + 40`
+ */
+f<Module> buildThinLTOTestModule(const LLVMContext& context, const TargetMachine& targetMachine, const Triple& triple, bool isMain) {
+    Module module = Module(isMain ? "main.spice" : "helper.spice", context);
+    module.setDataLayout(targetMachine.createDataLayout());
+    module.setTargetTriple(triple);
+    IRBuilder builder = IRBuilder(context);
+
+    Vector<Type> paramTypes;
+    paramTypes.pushBack(builder.getInt32Ty());
+    Type helperType = getFunctionType(builder.getInt32Ty(), paramTypes);
+    Function helper = isMain ? module.getOrInsertFunction("helper", helperType) : Function(module, "helper", helperType);
+    if isMain {
+        Vector<Type> noParams;
+        Function mainFct = Function(module, "main", getFunctionType(builder.getInt32Ty(), noParams));
+        BasicBlock entry = BasicBlock(context, "");
+        mainFct.pushBack(entry);
+        builder.setInsertPoint(entry);
+        Vector<Value> args;
+        args.pushBack(builder.getInt32(2));
+        builder.createRet(builder.createCall(helper, args, "result"));
+    } else {
+        BasicBlock entry = BasicBlock(context, "");
+        helper.pushBack(entry);
+        builder.setInsertPoint(entry);
+        builder.createRet(builder.createAdd(helper.getArg(0u), builder.getInt32(40), "sum"));
+    }
+    return module;
+}
+
+/**
+ * @return Whether the bytes of the haystack contain the needle
+ */
+f<bool> containsBytes(string haystack, unsigned long haystackSize, const String& needle) {
+    const unsigned long needleSize = needle.getLength();
+    for unsigned long i = 0ul; i + needleSize <= haystackSize; i++ {
+        unsigned long matched = 0ul;
+        while matched < needleSize && haystack[i + matched] == needle.getRaw()[matched] {
+            matched++;
+        }
+        if matched == needleSize {
+            return true;
+        }
+    }
+    return false;
+}
+
+#[test]
+f<bool> testThinLTOImportsAcrossModulesAndEmitsOneObjectPerModule() {
+    initializeNativeTarget();
+    initializeNativeAsmPrinter();
+
+    const Triple triple = getDefaultTargetTriple();
+    string error;
+    Target target = getTargetFromTriple(triple, &error);
+    TargetMachine targetMachine = target.createTargetMachine(triple, "generic", "", LLVMCodeGenOptLevel::Default, LLVMRelocMode::PIC, LLVMCodeModel::Default);
+
+    // Every module has its own context, as the modules of a parallel back end have
+    LLVMContext mainContext;
+    LLVMContext helperContext;
+    Module mainModule = buildThinLTOTestModule(mainContext, targetMachine, triple, true);
+    Module helperModule = buildThinLTOTestModule(helperContext, targetMachine, triple, false);
+
+    // Step 1: the pre-link pipeline of every module, then its bitcode with the module summary
+    PassBuilderOptions options;
+    PassBuilder mainPasses = PassBuilder(options);
+    mainPasses.addPass("thinlto-pre-link<O2>");
+    mainPasses.buildCustomPipeline();
+    assert !mainPasses.run(mainModule, targetMachine).isError();
+    PassBuilder helperPasses = PassBuilder(options);
+    helperPasses.addPass("thinlto-pre-link<O2>");
+    helperPasses.buildCustomPipeline();
+    assert !helperPasses.run(helperModule, targetMachine).isError();
+
+    String errorMessage;
+    ThinLTOBitcode mainBitcode;
+    ThinLTOBitcode helperBitcode;
+    assert !mainModule.writeThinLTOBitcode(mainBitcode, errorMessage);
+    assert !helperModule.writeThinLTOBitcode(helperBitcode, errorMessage);
+    assert mainBitcode.getSize() > 0ul && helperBitcode.getSize() > 0ul;
+
+    // Step 2 and 3: the generator imports `helper` into `main`, so the object of `main` does not reference it any more
+    ThinLTOCodeGenerator generator = ThinLTOCodeGenerator("generic", "", LLVMRelocMode::PIC, LLVMCodeGenOptLevel::Default, 2u);
+    assert !generator.addModule("main.spice", mainBitcode, errorMessage);
+    assert !generator.addModule("helper.spice", helperBitcode, errorMessage);
+    generator.preserveSymbol(String("main"));
+    assert !generator.run(errorMessage);
+    assert generator.getObjectCount() == 2ul;
+    assert generator.getObjectSize(0ul) > 0ul && generator.getObjectSize(1ul) > 0ul;
+    assert containsBytes(generator.getObjectStart(0ul), generator.getObjectSize(0ul), String("main"));
+    assert !containsBytes(generator.getObjectStart(0ul), generator.getObjectSize(0ul), String("helper"));
+    assert containsBytes(generator.getObjectStart(1ul), generator.getObjectSize(1ul), String("helper"));
+    return true;
+}
+
+#[test]
+f<bool> testThinLTOReportsErrorsInsteadOfEndingTheProcess() {
+    ThinLTOCodeGenerator generator = ThinLTOCodeGenerator("generic", "", LLVMRelocMode::PIC, LLVMCodeGenOptLevel::Default, 2u);
+
+    // A generator without modules has nothing to run
+    String errorMessage;
+    assert generator.run(errorMessage);
+    assert errorMessage == "No modules were added";
+
+    // Bitcode that was never written is rejected with a message
+    ThinLTOBitcode empty;
+    errorMessage.clear();
+    assert generator.addModule("empty.spice", empty, errorMessage);
+    assert errorMessage.contains("is empty");
     return true;
 }

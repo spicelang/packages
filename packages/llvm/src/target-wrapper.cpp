@@ -1,10 +1,13 @@
-/* llvm-c/Target.h helper functions wrappers.
+/* llvm-c/Target.h helper functions wrappers. This is a C++ file, because the sources of this package are compiled with the same
+ * flags, and the LLVM headers of the ThinLTO wrapper need a C++ standard flag, which a C file rejects.
  *
  * The LLVMInitializeAll* functions and friends are defined `static inline`, so
  * we can't bind directly to them (the function body is generated via macro),
  * so here are some wrappers.
  */
 #include <llvm-c/Target.h>
+
+extern "C" {
 
 /* The LLVMInitializeAll* functions of llvm-c/Target.h initialize every target of the LLVM build (see
  * llvm/Config/Targets.def), but these bindings only link the libraries of the AArch64, WebAssembly and X86 targets (see
@@ -68,3 +71,5 @@ LLVMBool LLVM_InitializeNativeAsmParser(void) { return LLVMInitializeNativeAsmPa
 LLVMBool LLVM_InitializeNativeAsmPrinter(void) { return LLVMInitializeNativeAsmPrinter(); }
 
 LLVMBool LLVM_InitializeNativeDisassembler(void) { return LLVMInitializeNativeDisassembler(); }
+
+} // extern "C"

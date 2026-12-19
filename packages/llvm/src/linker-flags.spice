@@ -9,6 +9,8 @@
     core.linux.linker.flag = "-lzstd", // zstd
     core.linux.linker.flag = "-luuid", // uuid
     // Paths - macOS
+    // The C++ headers of LLVM need C++17, which is not the default of the clang of macOS. The additional sources of the package are all C++ files
+    core.darwin.linker.flag = "-std=c++17",
     core.darwin.linker.flag = "-L$LLVM_LIB_DIR",
     // Holds one or more "-I<dir>" flags (space-separated); shell word-splitting forwards each as a separate include dir
     core.darwin.linker.flag = "$LLVM_INCLUDE_DIRS",
@@ -243,7 +245,7 @@
     core.linker.flag = "-lstdc++",
     core.linker.flag = "-pthread",
     // Wrapper around target macro definitions
-    core.linker.additionalSource = "target-wrapper.c",
+    core.linker.additionalSource = "target-wrapper.cpp",
     // C API wrapper around the ThinLTO code generator, which has no C API in the static libraries
     core.linker.additionalSource = "thinlto-wrapper.cpp"
 ]

@@ -3531,8 +3531,9 @@ f<bool> testThinLTOImportsAcrossModulesAndEmitsOneObjectPerModule() {
 
     // Step 2 and 3: the generator imports `helper` into `main`, so the object of `main` does not reference it any more
     ThinLTOCodeGenerator generator = ThinLTOCodeGenerator("generic", "", LLVMRelocMode::PIC, LLVMCodeGenOptLevel::Default, 2u);
-    assert !generator.addModule("main.spice", mainBitcode, errorMessage);
-    assert !generator.addModule("helper.spice", helperBitcode, errorMessage);
+    // The identifiers are longer than what a small string holds, so the generator reads freed memory if the wrapper does not keep them alive
+    assert !generator.addModule("/path/of/the/project/src/modules/the-main-module-of-the-program.spice", mainBitcode, errorMessage);
+    assert !generator.addModule("/path/of/the/project/src/modules/the-helper-module-of-the-program.spice", helperBitcode, errorMessage);
     generator.preserveSymbol(String("main"));
     assert !generator.run(errorMessage);
     assert generator.getObjectCount() == 2ul;

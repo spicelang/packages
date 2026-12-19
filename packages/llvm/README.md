@@ -7,7 +7,7 @@ object files or assembly. These are the bindings that the Spice compiler itself 
 
 ```toml
 [dependencies]
-llvm = "^0.1.0"
+llvm = "^0.2.0"
 ```
 
 ```spice

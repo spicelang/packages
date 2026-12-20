@@ -853,7 +853,7 @@ public p Type.dump() {
     LLVMDumpType(this.self);
 }
 
-public f<Type> Type.getStructElementType(unsigned int idx) {
+public const f<Type> Type.getStructElementType(unsigned int idx) {
     return Type{ LLVMStructGetTypeAtIndex(this.self, idx) };
 }
 
@@ -972,11 +972,11 @@ public f<unsigned long> DataLayout.getTypeSize(Type ty) {
     return this.getTypeSizeInBits(ty) / 8;
 }
 
-public f<unsigned long> DataLayout.getTypeSizeInBits(Type ty) {
+public const f<unsigned long> DataLayout.getTypeSizeInBits(Type ty) {
     return LLVMSizeOfTypeInBits(this.self, ty.self);
 }
 
-public f<unsigned long> DataLayout.getTypeAllocSize(Type ty) {
+public const f<unsigned long> DataLayout.getTypeAllocSize(Type ty) {
     return LLVMABISizeOfType(this.self, ty.self);
 }
 
@@ -984,12 +984,12 @@ public f<unsigned int> DataLayout.getTypeAlignment(Type ty) {
     return LLVMPreferredAlignmentOfType(this.self, ty.self);
 }
 
-public f<unsigned int> DataLayout.getABITypeAlign(Type ty) {
+public const f<unsigned int> DataLayout.getABITypeAlign(Type ty) {
     return LLVMABIAlignmentOfType(this.self, ty.self);
 }
 
 // Equivalent to getStructLayout(structTy)->getElementOffset(idx)
-public f<unsigned long> DataLayout.getStructElementOffset(Type structTy, unsigned int idx) {
+public const f<unsigned long> DataLayout.getStructElementOffset(Type structTy, unsigned int idx) {
     return LLVMOffsetOfElement(this.self, structTy.self, idx);
 }
 
@@ -1037,7 +1037,7 @@ public p Triple.dtor() {
     LLVMDisposeMessage(this.value);
 }
 
-public f<Triple> Triple.normalize() {
+public const f<Triple> Triple.normalize() {
     return Triple{ LLVMNormalizeTargetTriple(this.value) };
 }
 
@@ -1054,20 +1054,20 @@ f<String> Triple.getTripleFragment(unsigned long index) {
     return fragments.get(index);
 }
 
-public f<String> Triple.getArchName() {
+public const f<String> Triple.getArchName() {
     return this.getTripleFragment(0l);
 }
 
-public f<String> Triple.getVendorName() {
+public const f<String> Triple.getVendorName() {
     return this.getTripleFragment(1l);
 }
 
-public f<String> Triple.getOSName() {
+public const f<String> Triple.getOSName() {
     return this.getTripleFragment(2l);
 }
 
 // Like llvm::Triple::getArchTypeName(getArch()): the canonical name of the architecture, e.g. 'aarch64' for 'arm64'
-public f<String> Triple.getArchTypeName() {
+public const f<String> Triple.getArchTypeName() {
     const String archName = this.getArchName();
     // Aliases of llvm::Triple::parseArch, that do not match the canonical name
     const dyn aarch64Aliases = ["arm64", "arm64e", "arm64ec", "aarch64_lfi"];
@@ -1095,7 +1095,7 @@ public f<String> Triple.getArchTypeName() {
 }
 
 // Like llvm::Triple::getOSTypeName(getOS()): the canonical name of the OS without version, e.g. 'darwin' for 'darwin25.6.0'
-public f<String> Triple.getOSTypeName() {
+public const f<String> Triple.getOSTypeName() {
     const String osName = this.getOSName();
     // OS names and their aliases in the order of llvm/TargetParser/TripleName.def. Like llvm::Triple::parseOS, the first one,
     // that the OS fragment starts with, wins. This also skips version suffixes, while keeping digits of names like 'ps4'.
@@ -1134,18 +1134,18 @@ public f<bool> Triple.empty() {
 
 // The following predicates mirror the ones of llvm::Triple, based on the textual triple fragments
 
-public f<bool> Triple.isOSLinux() {
+public const f<bool> Triple.isOSLinux() {
     const String osName = this.getOSName();
     return osName.startsWith("linux");
 }
 
-public f<bool> Triple.isOSWindows() {
+public const f<bool> Triple.isOSWindows() {
     const String osName = this.getOSName();
     return osName.startsWith("windows") || osName.startsWith("win32") || osName.startsWith("mingw") || osName.startsWith("cygwin");
 }
 
 // All Apple OSes are Darwin based, like llvm::Triple::isOSDarwin()
-public f<bool> Triple.isOSDarwin() {
+public const f<bool> Triple.isOSDarwin() {
     const String osName = this.getOSName();
     if osName.startsWith("darwin") || osName.startsWith("macos") || osName.startsWith("ios") || osName.startsWith("tvos") {
         return true;
@@ -1156,33 +1156,33 @@ public f<bool> Triple.isOSDarwin() {
     return osName.startsWith("bridgeos");
 }
 
-public f<bool> Triple.isX86() {
+public const f<bool> Triple.isX86() {
     const String archName = this.getArchName();
     return archName == "i386" || archName == "i486" || archName == "i586" || archName == "i686" || archName == "x86";
 }
 
-public f<bool> Triple.isX86_64() {
+public const f<bool> Triple.isX86_64() {
     const String archName = this.getArchName();
     return archName == "x86_64" || archName == "amd64";
 }
 
-public f<bool> Triple.isAArch64() {
+public const f<bool> Triple.isAArch64() {
     const String archName = this.getArchName();
     return archName.startsWith("aarch64") || archName.startsWith("arm64");
 }
 
-public f<bool> Triple.isPPC() {
+public const f<bool> Triple.isPPC() {
     const String archName = this.getArchName();
     return archName.startsWith("powerpc") || archName.startsWith("ppc");
 }
 
-public f<bool> Triple.isWasm() {
+public const f<bool> Triple.isWasm() {
     const String archName = this.getArchName();
     return archName.startsWith("wasm");
 }
 
 // Like getObjectFormat() == llvm::Triple::MachO. Darwin based OSes use the MachO object format
-public f<bool> Triple.isMachO() {
+public const f<bool> Triple.isMachO() {
     return this.isOSDarwin();
 }
 
@@ -1729,7 +1729,7 @@ public f<bool> TargetMachine.emitToString(const Module& module, LLVMCodeGenFileT
     return false;
 }
 
-public f<DataLayout> TargetMachine.createDataLayout() {
+public const f<DataLayout> TargetMachine.createDataLayout() {
     return DataLayout{ LLVMCreateTargetDataLayout(this.self) };
 }
 
@@ -1738,7 +1738,7 @@ public type Target struct {
     LLVMTargetRef self
 }
 
-public f<TargetMachine> Target.createTargetMachine(Triple triple, string cpu, string features, LLVMCodeGenOptLevel optLevel, LLVMRelocMode relocMode, LLVMCodeModel codeModel) {
+public const f<TargetMachine> Target.createTargetMachine(Triple triple, string cpu, string features, LLVMCodeGenOptLevel optLevel, LLVMRelocMode relocMode, LLVMCodeModel codeModel) {
     return TargetMachine{ LLVMCreateTargetMachine(this.self, triple.value, cpu, features, optLevel, relocMode, codeModel) };
 }
 
@@ -2230,7 +2230,7 @@ public type Metadata struct {
     LLVMMetadataRef self = nil<LLVMMetadataRef>
 }
 
-public f<bool> Metadata.isNull() {
+public const f<bool> Metadata.isNull() {
     return this.self == nil<LLVMMetadataRef>;
 }
 
@@ -2253,12 +2253,12 @@ public f<Metadata> getMDNode(const LLVMContext& context, const Vector<Metadata>&
 }
 
 // Like llvm::DIType::getSizeInBits
-public f<unsigned long> Metadata.getDITypeSizeInBits() {
+public const f<unsigned long> Metadata.getDITypeSizeInBits() {
     return LLVMDITypeGetSizeInBits(this.self);
 }
 
 // Like llvm::DIType::getAlignInBits
-public f<unsigned int> Metadata.getDITypeAlignInBits() {
+public const f<unsigned int> Metadata.getDITypeAlignInBits() {
     return LLVMDITypeGetAlignInBits(this.self);
 }
 
@@ -2503,11 +2503,11 @@ public p Type.ctor() {
     this.self = nil<LLVMTypeRef>;
 }
 
-public f<bool> Type.isNull() {
+public const f<bool> Type.isNull() {
     return this.self == nil<LLVMTypeRef>;
 }
 
-public f<bool> Type.isSameAs(const Type& other) {
+public const f<bool> Type.isSameAs(const Type& other) {
     return this.self == other.self;
 }
 
@@ -2515,11 +2515,11 @@ public f<LLVMTypeKind> Type.getKind() {
     return LLVMGetTypeKind(this.self);
 }
 
-public f<bool> Type.isPointerTy() {
+public const f<bool> Type.isPointerTy() {
     return this.getKind() == LLVMTypeKind::PointerTypeKind;
 }
 
-public f<bool> Type.isIntegerTy() {
+public const f<bool> Type.isIntegerTy() {
     return this.getKind() == LLVMTypeKind::IntegerTypeKind;
 }
 
@@ -2527,7 +2527,7 @@ public f<bool> Type.isIntegerTy(unsigned int bitWidth) {
     return this.isIntegerTy() && LLVMGetIntTypeWidth(this.self) == bitWidth;
 }
 
-public f<unsigned int> Type.getIntegerBitWidth() {
+public const f<unsigned int> Type.getIntegerBitWidth() {
     return LLVMGetIntTypeWidth(this.self);
 }
 
@@ -2547,7 +2547,7 @@ public f<bool> Type.isStructTy() {
     return this.getKind() == LLVMTypeKind::StructTypeKind;
 }
 
-public f<bool> Type.isAggregateType() {
+public const f<bool> Type.isAggregateType() {
     return this.isStructTy() || this.isArrayTy();
 }
 
@@ -2564,7 +2564,7 @@ public f<Type> Type.getArrayElementType() {
 }
 
 // Function types
-public f<Type> Type.getReturnType() {
+public const f<Type> Type.getReturnType() {
     return Type{ LLVMGetReturnType(this.self) };
 }
 
@@ -2572,7 +2572,7 @@ public f<unsigned int> Type.getNumParams() {
     return LLVMCountParamTypes(this.self);
 }
 
-public f<Vector<Type>> Type.getParamTypes() {
+public const f<Vector<Type>> Type.getParamTypes() {
     Vector<Type> paramTypes;
     const unsigned int paramCount = LLVMCountParamTypes(this.self);
     for unsigned int i = 0; i < paramCount; i++ {
@@ -2586,7 +2586,7 @@ public f<Vector<Type>> Type.getParamTypes() {
     return paramTypes;
 }
 
-public f<bool> Type.isFunctionVarArg() {
+public const f<bool> Type.isFunctionVarArg() {
     return LLVMIsFunctionVarArg(this.self) != 0;
 }
 
@@ -2595,15 +2595,15 @@ public f<Type> getVoidTy(const LLVMContext& context) {
 }
 
 // ----- Value -----
-public f<bool> Value.isNull() {
+public const f<bool> Value.isNull() {
     return this.self == nil<LLVMValueRef>;
 }
 
-public f<bool> Value.isSameAs(const Value& other) {
+public const f<bool> Value.isSameAs(const Value& other) {
     return this.self == other.self;
 }
 
-public f<Type> Value.getType() {
+public const f<Type> Value.getType() {
     return Type{ LLVMTypeOf(this.self) };
 }
 
@@ -2611,7 +2611,7 @@ public p Value.setName(string name) {
     LLVMSetValueName2(this.self, name, cast<unsigned long>(len(name)));
 }
 
-public f<String> Value.getName() {
+public const f<String> Value.getName() {
     unsigned long length = 0l;
     const string name = LLVMGetValueName2(this.self, &length);
     return String(name);
@@ -2621,15 +2621,15 @@ public f<Value> Value.getNextInstruction() {
     return Value{ LLVMGetNextInstruction(this.self) };
 }
 
-public f<bool> Value.isAllocaInst() {
+public const f<bool> Value.isAllocaInst() {
     return LLVMIsAAllocaInst(this.self) != nil<LLVMValueRef>;
 }
 
-public f<bool> Value.isPHINode() {
+public const f<bool> Value.isPHINode() {
     return LLVMIsAPHINode(this.self) != nil<LLVMValueRef>;
 }
 
-public f<bool> Value.isGlobalVariable() {
+public const f<bool> Value.isGlobalVariable() {
     return LLVMIsAGlobalVariable(this.self) != nil<LLVMValueRef>;
 }
 
@@ -2642,7 +2642,7 @@ public f<bool> Value.isConstantFP() {
 }
 
 // Like llvm::Constant::isNullValue()
-public f<bool> Value.isNullValue() {
+public const f<bool> Value.isNullValue() {
     return LLVMIsNull(this.self) != 0;
 }
 
@@ -2692,7 +2692,7 @@ public p Value.setConstant(bool isConstant) {
     LLVMSetGlobalConstant(this.self, cast<LLVMBool>(isConstant));
 }
 
-public f<bool> Value.isConstant() {
+public const f<bool> Value.isConstant() {
     return LLVMIsGlobalConstant(this.self) != 0;
 }
 
@@ -2712,7 +2712,7 @@ public p Value.setComdat(Comdat comdat) {
     LLVMSetComdat(this.self, comdat.self);
 }
 
-public f<Type> Value.getValueType() {
+public const f<Type> Value.getValueType() {
     return Type{ LLVMGlobalGetValueType(this.self) };
 }
 
@@ -2837,7 +2837,7 @@ public p BasicBlock.ctor() {
     this.self = nil<LLVMBasicBlockRef>;
 }
 
-public f<bool> BasicBlock.isNull() {
+public const f<bool> BasicBlock.isNull() {
     return this.self == nil<LLVMBasicBlockRef>;
 }
 
@@ -2864,11 +2864,11 @@ public p Function.ctor() {
     this.fctType = Type();
 }
 
-public f<bool> Function.isNull() {
+public const f<bool> Function.isNull() {
     return this.self == nil<LLVMValueRef>;
 }
 
-public f<Value> Function.asValue() {
+public const f<Value> Function.asValue() {
     return Value{ this.self };
 }
 

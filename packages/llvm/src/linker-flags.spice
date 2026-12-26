@@ -247,5 +247,7 @@
     // Wrapper around target macro definitions
     core.linker.additionalSource = "target-wrapper.cpp",
     // C API wrapper around the ThinLTO code generator, which has no C API in the static libraries
-    core.linker.additionalSource = "thinlto-wrapper.cpp"
+    core.linker.additionalSource = "thinlto-wrapper.cpp",
+    // Cache for the lookup of attribute kinds by name
+    core.linker.additionalSource = "attribute-wrapper.cpp"
 ]

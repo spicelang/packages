@@ -1,6 +1,7 @@
 #![core.compiler.warnings.ignore]
 
 // Std imports
+import "std/data/span";
 import "std/data/vector";
 import "std/io/file";
 
@@ -295,14 +296,8 @@ public f<bool> Compiler.compileToBuffer(llvm::Module& module, Vector<byte>& outp
     // Copy the object bytes out of the buffer. They can contain zero bytes, so the buffer can't be treated as a string
     const byte* bufferStart = LLVMGetBufferStart(buffer);
     const unsigned long bufferSize = LLVMGetBufferSize(buffer);
-    // Size the vector once and fill it by index. Pushing the bytes one by one is much slower
-    output = Vector<byte>(bufferSize, cast<byte>(0));
-    byte* outputStart = output.getDataPtr();
-    unsafe {
-        for unsigned long i = 0l; i < bufferSize; i++ {
-            outputStart[i] = bufferStart[i];
-        }
-    }
+    // Construct the vector from the whole buffer at once. Pushing the bytes one by one is much slower
+    output = Vector<byte>(Span<const byte>(bufferStart, bufferSize));
     LLVMDisposeMemoryBuffer(buffer);
     return false;
 }

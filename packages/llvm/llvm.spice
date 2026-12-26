@@ -611,7 +611,7 @@ ext f<LLVMBasicBlockRef> LLVMGetNextBasicBlock(LLVMBasicBlockRef /*BB*/);
 ext f<LLVMBool> LLVMIsDeclaration(LLVMValueRef /*Global*/);
 ext p LLVMPositionBuilderBeforeDbgRecords(LLVMBuilderRef /*Builder*/, LLVMBasicBlockRef /*Block*/, LLVMValueRef /*Instr*/);
 ext p LLVMInstructionSetDebugLoc(LLVMValueRef /*Inst*/, LLVMMetadataRef /*Loc*/);
-ext f<unsigned int> LLVMGetEnumAttributeKindForName(string /*Name*/, unsigned long /*SLen*/);
+ext f<unsigned int> LLVM_GetCachedEnumAttributeKindForName(string /*Name*/, unsigned long /*SLen*/);
 ext f<LLVMAttributeRef> LLVMCreateEnumAttribute(LLVMContextRef /*C*/, unsigned int /*KindID*/, unsigned long /*Val*/);
 ext f<LLVMAttributeRef> LLVMCreateStringAttribute(LLVMContextRef /*C*/, string /*K*/, unsigned int /*KLength*/, string /*V*/, unsigned int /*VLength*/);
 ext f<LLVMAttributeRef> LLVMCreateTypeAttribute(LLVMContextRef /*C*/, unsigned int /*KindID*/, LLVMTypeRef /*TypeRef*/);
@@ -2212,7 +2212,7 @@ public const unsigned int LIKELY_BRANCH_WEIGHT = 1048575; // (1 << 20) - 1
 public const unsigned int UNLIKELY_BRANCH_WEIGHT = 1;
 
 f<unsigned int> getAttrKind(string name) {
-    const unsigned int kind = LLVMGetEnumAttributeKindForName(name, cast<unsigned long>(len(name)));
+    const unsigned int kind = LLVM_GetCachedEnumAttributeKindForName(name, cast<unsigned long>(len(name)));
     assert kind != 0; // Unknown attribute kind
     return kind;
 }
@@ -3558,5 +3558,16 @@ f<bool> testThinLTOReportsErrorsInsteadOfEndingTheProcess() {
     errorMessage.clear();
     assert generator.addModule("empty.spice", empty, errorMessage);
     assert errorMessage.contains("is empty");
+    return true;
+}
+
+#[test]
+f<bool> testAttributeKindCache() {
+    // The second lookup of a name comes from the cache, also if the name is at another address
+    const unsigned int noUnwind = getAttrKind("nounwind");
+    assert getAttrKind("nounwind") == noUnwind;
+    const String copy = String("nounwind");
+    assert getAttrKind(copy.getRaw()) == noUnwind;
+    assert getAttrKind("noreturn") != noUnwind;
     return true;
 }

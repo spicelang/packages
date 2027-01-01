@@ -114,12 +114,44 @@ where LLVM requires that (context, module, builder, target machine, messages, ..
 | `IRBuilder`                                      | Instruction builder (`createAdd`, `createCall`, `createLoad`, `createStore`, `createBr`, ...) |
 | `Metadata`, `DIBuilder`                          | Metadata and debug info                                                                     |
 | `Triple`, `Target`, `TargetMachine`, `DataLayout` | Target selection, code generation (`emitToFile`, `emitToString`) and type layout            |
-| `PassBuilderOptions`, `PassBuilder`              | New pass manager pipelines (`buildPerModuleDefaultPipeline`, `run`)                         |
+| `PassBuilderOptions`, `PassBuilder`              | New pass manager pipelines (`buildPerModuleDefaultPipeline`, `run`), with profiles (see below) |
 | `ThinLTOBitcode`, `ThinLTOCodeGenerator`         | ThinLTO: bitcode with module summary, import across modules, one object per module (see below) |
 | `verifyFunction`, `verifyModule`                 | IR verifier                                                                                 |
 | `initializeNative*`, `initializeAll*`            | Target initialization                                                                       |
 | `getVersion`, `getVersionString`                 | Version of the linked LLVM                                                                  |
 | `Message`, `LLVMError`                           | Owned LLVM messages and errors                                                              |
+
+## Profile-guided optimization
+
+The LLVM C API cannot pass a profile to the pass builder. So the package runs the pipelines through a small C++ file
+(`src/pass-builder-wrapper.cpp`), which sets the `PGOOptions` of LLVM like clang does for `-fprofile-generate` and `-fprofile-use`.
+
+```spice
+// 1. Instrument the modules. Link the program with the profile runtime of LLVM, e.g. with `clang -fprofile-generate`
+llvm::PassBuilderOptions options;
+options.setProfileGenerate("default_%m.profraw");
+llvm::PassBuilder passBuilder = llvm::PassBuilder(options);
+passBuilder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+passBuilder.run(module, targetMachine);
+
+// 2. Run the program and merge its raw profiles: llvm-profdata merge default_*.profraw -o app.profdata
+
+// 3. Optimize the same modules with the profile
+llvm::PassBuilderOptions profileOptions;
+String error;
+assert !profileOptions.setProfileUse("app.profdata", error);
+```
+
+Notes:
+
+- The `default<Ox>`, `lto-pre-link<Ox>` and `thinlto-pre-link<Ox>` pipelines instrument a module or apply the profile. The pipelines
+  after the link do neither, so all stages can share the options.
+- Use the same optimization level for both builds. `O1` and above inline small functions and simplify the control flow before they
+  count, so their profile does not match a module at `O0`, and the other way around.
+- `setProfileUse` reports a missing or unusable profile as an error. Later warnings, e.g. about a function that changed since the
+  profile was generated, go to the diagnostic handler of the context. Collect them with `LLVMContext.setDiagnosticCollector`.
+- A profile tells functions with local linkage apart by the name of their module, so give every module a unique name.
+- `llvm-profdata` and the profile runtime have to come from the same LLVM version as the package.
 
 ## ThinLTO
 

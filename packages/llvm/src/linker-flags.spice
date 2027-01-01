@@ -248,6 +248,8 @@
     core.linker.additionalSource = "target-wrapper.cpp",
     // C API wrapper around the ThinLTO code generator, which has no C API in the static libraries
     core.linker.additionalSource = "thinlto-wrapper.cpp",
+    // C API wrapper around the pass builder, because the one of LLVM has no profile-guided optimization
+    core.linker.additionalSource = "pass-builder-wrapper.cpp",
     // Cache for the lookup of attribute kinds by name
     core.linker.additionalSource = "attribute-wrapper.cpp"
 ]
